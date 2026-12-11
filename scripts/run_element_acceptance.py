@@ -48,6 +48,8 @@ STAGES = frozenset((
 ))
 FAILURES = frozenset(("fixture_operation", "browser_acceptance", "native_acceptance", "deadline", "evidence", "log_scan"))
 NATIVE_STAGES = ("microphone_cryptor", "late_login", "late_sync", "late_bootstrap", "late_join", "group_roster")
+ROSTER_FAILURES = ("first_self", "first_browser", "first_late", "late_first", "late_browser", "late_self",
+                   "unexpected_roster", "multiple_missing", "unavailable")
 NATIVE_STAGE_PREFIX = "MORPHEUS_ELEMENT_NATIVE_STAGE "
 MAX_LOG_BYTES = 64 * 1024 * 1024
 MAX_LOG_FILES = 128
@@ -79,6 +81,14 @@ def native_stages(output: str) -> tuple[str, ...]:
             continue
         end = output.find("\n", start)
         end = len(output) if end < 0 else end
+        if len(result) == len(NATIVE_STAGES) and end - start <= 96:
+            for reason in ROSTER_FAILURES:
+                if output[start:end] == NATIVE_STAGE_PREFIX + reason:
+                    result.append(reason)
+                    break
+            else:
+                return ("invalid",)
+            continue
         if (len(result) >= len(NATIVE_STAGES) or end - start > 96
                 or output[start:end] != NATIVE_STAGE_PREFIX + NATIVE_STAGES[len(result)]):
             return ("invalid",)

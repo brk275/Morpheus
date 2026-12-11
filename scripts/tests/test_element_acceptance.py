@@ -72,6 +72,12 @@ class EvidenceTests(unittest.TestCase):
             output = "\n".join(lines[:count])
             self.assertEqual(target.native_stages(output), target.NATIVE_STAGES[:count])
             self.assertEqual(target.diagnostics(output), {"native_stage": target.NATIVE_STAGES[count - 1]})
+        for reason in target.ROSTER_FAILURES:
+            marker = target.NATIVE_STAGE_PREFIX + reason
+            output = "\n".join(lines + [marker])
+            self.assertEqual(target.diagnostics(output), {"native_stage": reason})
+            for bad in (marker, output + " extra", output + "\n" + marker):
+                self.assertEqual(target.native_stages(bad), ("invalid",))
         self.assertEqual(target.native_stages("ordinary private log"), ())
         for output in (lines[1], lines[0] + "\n" + lines[0], "\n".join(lines + [lines[-1]]),
                        lines[0] + " private", target.NATIVE_STAGE_PREFIX + "opaque_secret",

@@ -473,15 +473,41 @@ async fn group_and_screen(
         .await
         .expect("Late-peer join failed");
     eprintln!("MORPHEUS_ELEMENT_NATIVE_STAGE group_roster");
-    timeout(Duration::from_secs(90), async {
+    let convergence = timeout(Duration::from_secs(90), async {
         while !exact_roster(rtc, room, &[&alice.user_id, &bob.user_id, &carol.user_id])
             || !exact_roster(&late, room, &[&alice.user_id, &bob.user_id, &carol.user_id])
         {
             sleep(Duration::from_millis(200)).await;
         }
     })
-    .await
-    .expect("Three-member native rosters did not converge");
+    .await;
+    if convergence.is_err() {
+        // Only after failure, classify the missing fixture role without emitting identities.
+        let users = [&alice.user_id[..], &bob.user_id[..], &carol.user_id[..]];
+        let reason = match (rtc.participants(room), late.participants(room)) {
+            (Ok(first), Ok(last)) => {
+                let mut missing = Vec::new();
+                for (members, labels) in [
+                    (&first, ["first_self", "first_browser", "first_late"]),
+                    (&last, ["late_first", "late_browser", "late_self"]),
+                ] {
+                    for (user, label) in users.into_iter().zip(labels) {
+                        if !members.iter().any(|member| member.user_id == user) {
+                            missing.push(label);
+                        }
+                    }
+                }
+                match missing.as_slice() {
+                    [] => "unexpected_roster",
+                    [only] => *only,
+                    _ => "multiple_missing",
+                }
+            }
+            _ => "unavailable",
+        };
+        eprintln!("MORPHEUS_ELEMENT_NATIVE_STAGE {reason}");
+    }
+    convergence.expect("Three-member native rosters did not converge");
     eprintln!("MORPHEUS_ELEMENT_CHECK native_group_roster=true");
 
     // A newly created device must actually decrypt the already-running sender,
