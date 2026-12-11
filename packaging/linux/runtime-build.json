@@ -113,7 +113,7 @@
     "total_seconds": 1200
   },
   "claim": "Source recipe and exact input identity only; no reproducibility, runtime, distribution, signing or release acceptance. GCC runtime/corresponding-source compliance remains separately unresolved.",
-  "host_manifest_sha256": "f5a8b93d2d6d670e66c085184fe49135bf7634530838d9fdfed7d7e0390b6656",
+  "host_manifest_sha256": "f2171fa0737789f1f610b02aeda5728190d930722681a7f4cb2a6455ac03e3c8",
   "kernel_headers": {
     "asm-generic/bitsperlong.h": "/usr/include/asm-generic/bitsperlong.h",
     "asm-generic/int-ll64.h": "/usr/include/asm-generic/int-ll64.h",
