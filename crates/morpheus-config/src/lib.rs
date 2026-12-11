@@ -2288,9 +2288,12 @@ impl ConfigStore {
         config_raw: Result<String, InputError>,
     ) -> (WatchSignature, Result<LoadedConfig, ConfigError>) {
         let mut theme_raw = None;
+        let mut selected = None;
         let result = decode_config_sample(&config_raw).and_then(|config| {
             let theme = if let Some(name) = config.appearance.theme_pack.as_deref() {
-                let raw = read_bounded(&self.theme_path(name)?, MAX_THEME_BYTES);
+                let path = self.theme_path(name)?;
+                let raw = read_bounded(&path, MAX_THEME_BYTES);
+                selected = Some((name.to_owned(), path));
                 let theme = decode_theme_sample(name, &raw);
                 theme_raw = Some(raw);
                 Some(theme?)
@@ -2299,15 +2302,57 @@ impl ConfigStore {
             };
             Ok(LoadedConfig { config, theme })
         });
-        ((config_raw, theme_raw), result)
+        (
+            WatchSignature {
+                config_raw,
+                theme_raw,
+                selected,
+            },
+            result,
+        )
     }
 
-    /// Keep a whole bounded config/theme sample outside an admitted Morpheus
-    /// publication. No signature is remembered when the path claim is busy.
+    /// Compare bounded bytes before parsing. Even when the config is unchanged,
+    /// sample its validated theme path so theme-only edits and recovery wake the UI.
+    fn poll_theme(
+        &self,
+        last: &mut Option<WatchSignature>,
+    ) -> Option<Result<LoadedConfig, ConfigError>> {
+        self.read_while_idle(|| {
+            let raw = read_bounded(self.path(), MAX_CONFIG_BYTES);
+            if let Some(previous) = last.as_mut()
+                && previous.config_raw == raw
+            {
+                let (name, path) = previous.selected.as_ref()?;
+                let theme = read_bounded(path, MAX_THEME_BYTES);
+                if previous.theme_raw.as_ref() == Some(&theme) {
+                    return None;
+                }
+                // Publish the exact bytes just compared, even if the editor
+                // replaces the theme again before decoding completes.
+                let result = decode_config_sample(&raw).and_then(|config| {
+                    let theme = decode_theme_sample(name, &theme)?;
+                    Ok(LoadedConfig {
+                        config,
+                        theme: Some(theme),
+                    })
+                });
+                previous.theme_raw = Some(theme);
+                return Some(result);
+            }
+            let (signature, result) = self.sample_with_theme(raw);
+            *last = Some(signature);
+            Some(result)
+        })?
+    }
+
+    #[cfg(test)]
     fn sample_with_theme_while_idle(
         &self,
     ) -> Option<(WatchSignature, Result<LoadedConfig, ConfigError>)> {
-        self.read_while_idle(|| self.sample_with_theme(read_bounded(self.path(), MAX_CONFIG_BYTES)))
+        let mut last = None;
+        let result = self.poll_theme(&mut last)?;
+        Some((last.unwrap(), result))
     }
 
     /// Watch the settings file and its selected theme pack as a single unit.
@@ -2325,13 +2370,9 @@ impl ConfigStore {
             let mut last_signature: Option<WatchSignature> = None;
             loop {
                 thread::sleep(interval);
-                let Some((signature, result)) = store.sample_with_theme_while_idle() else {
+                let Some(result) = store.poll_theme(&mut last_signature) else {
                     continue;
                 };
-                if last_signature.as_ref() == Some(&signature) {
-                    continue;
-                }
-                last_signature = Some(signature);
                 if sender.send(result).is_err() {
                     break;
                 }
@@ -2350,21 +2391,15 @@ impl ConfigStore {
     ) -> std::io::Result<OwnedWatch<Result<LoadedConfig, ConfigError>>> {
         let store = self.clone();
         let mut last_signature: Option<WatchSignature> = None;
-        watch::spawn(interval, move || {
-            let (signature, result) = store.sample_with_theme_while_idle()?;
-            if last_signature.as_ref() == Some(&signature) {
-                return None;
-            }
-            last_signature = Some(signature);
-            Some(result)
-        })
+        watch::spawn(interval, move || store.poll_theme(&mut last_signature))
     }
 }
 
-type WatchSignature = (
-    Result<String, InputError>,
-    Option<Result<String, InputError>>,
-);
+struct WatchSignature {
+    config_raw: Result<String, InputError>,
+    theme_raw: Option<Result<String, InputError>>,
+    selected: Option<(String, PathBuf)>,
+}
 
 fn decode_config_sample(raw: &Result<String, InputError>) -> Result<Config, ConfigError> {
     match raw {
@@ -2753,6 +2788,14 @@ mod tests {
     use super::*;
     use std::fs;
 
+    // Each test uses a private directory. Publish one complete external edit
+    // so the watcher cannot sample an empty file between truncation and write.
+    fn publish_edit(path: &Path, contents: impl AsRef<[u8]>) {
+        let staged = path.with_extension("fixture-edit");
+        fs::write(&staged, contents).unwrap();
+        fs::rename(staged, path).unwrap();
+    }
+
     #[test]
     fn audio_ids_roundtrip_without_device_names_or_schema_changes() {
         let mut config: Config = toml::from_str("schema_version = 1").unwrap();
@@ -3063,7 +3106,7 @@ mod tests {
                 .navigation,
             NavigationMode::Sidebar
         );
-        fs::write(store.path(), "[layout]\nnavigation = \"unknown\"\n").unwrap();
+        publish_edit(store.path(), "[layout]\nnavigation = \"unknown\"\n");
         assert!(matches!(
             updates.recv_timeout(Duration::from_secs(2)).unwrap(),
             Err(ConfigError::Decode(_))
@@ -3075,7 +3118,7 @@ mod tests {
             "[layout]\nnavigation = \"unknown\"\n"
         );
         // Removing the table restores all three defaults.
-        fs::write(store.path(), "schema_version = 1\n").unwrap();
+        publish_edit(store.path(), "schema_version = 1\n");
         let restored = updates
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
@@ -3158,7 +3201,7 @@ mod tests {
 
         let themes = store.themes_dir().unwrap();
         fs::create_dir_all(&themes).unwrap();
-        fs::write(themes.join("missing.toml"), "not valid = [").unwrap();
+        publish_edit(&themes.join("missing.toml"), "not valid = [");
         assert!(matches!(
             updates.recv_timeout(Duration::from_secs(2)).unwrap(),
             Err(ConfigError::Decode(_))
@@ -4319,6 +4362,40 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_config_tracks_theme_errors_recovery_and_selection_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConfigStore::at(directory.path().join("config.toml"));
+        let mut config = Config::default();
+        config.appearance.theme_pack = Some("custom".into());
+        store.save(&config).unwrap();
+        fs::create_dir_all(store.themes_dir().unwrap()).unwrap();
+        let path = store.theme_path("custom").unwrap();
+        let mut last = None;
+        let mut poll = || store.poll_theme(&mut last);
+        assert!(poll().unwrap().is_err());
+        assert!(poll().is_none());
+        publish_edit(&path, "broken = [");
+        assert!(matches!(poll(), Some(Err(ConfigError::Decode(_)))));
+        assert!(poll().is_none());
+
+        let theme = BuiltInStylePreset::Nocturne.theme().unwrap();
+        publish_edit(&path, toml::to_string(&theme).unwrap());
+        assert_eq!(poll().unwrap().unwrap().theme, Some(theme));
+        assert!(poll().is_none());
+
+        config.appearance.theme_pack = None;
+        store.save(&config).unwrap();
+        assert!(poll().unwrap().unwrap().theme.is_none());
+        publish_edit(&path, "broken = [");
+        assert!(poll().is_none());
+        publish_edit(store.path(), "broken = [");
+        assert!(matches!(poll(), Some(Err(ConfigError::Decode(_)))));
+        assert!(poll().is_none());
+        store.save(&config).unwrap();
+        assert_eq!(poll().unwrap().unwrap().config, config);
+    }
+
+    #[test]
     fn watcher_publication_uses_its_bounded_config_and_theme_samples() {
         let directory = tempfile::tempdir().unwrap();
         let store = ConfigStore::at(directory.path().join("config.toml"));
@@ -4340,8 +4417,8 @@ mod tests {
         let invalid_theme = "untrusted-theme-value = [\n";
         fs::write(store.path(), invalid_config).unwrap();
         let (signature, loaded) = store.sample_with_theme(config_sample.clone());
-        assert_eq!(signature.0, config_sample);
-        assert_eq!(signature.1.as_ref(), Some(&theme_sample));
+        assert_eq!(signature.config_raw, config_sample);
+        assert_eq!(signature.theme_raw.as_ref(), Some(&theme_sample));
         assert_eq!(
             loaded.unwrap(),
             LoadedConfig {
@@ -4359,13 +4436,14 @@ mod tests {
         // selected theme's exact error sample together; it never reloads the
         // now-invalid config path or returns the previously valid theme.
         let (signature, loaded) = store.sample_with_theme(config_sample.clone());
-        assert_eq!(signature.0, config_sample);
-        assert_eq!(signature.1.as_ref().unwrap().as_deref(), Ok(invalid_theme));
+        assert_eq!(signature.config_raw, config_sample);
+        let sampled = signature.theme_raw.as_ref().unwrap();
+        assert_eq!(sampled.as_deref(), Ok(invalid_theme));
         assert!(matches!(loaded, Err(ConfigError::Decode(_))));
         let (signature, invalid) =
             store.sample_with_theme(read_bounded(store.path(), MAX_CONFIG_BYTES));
-        assert_eq!(signature.0.as_deref(), Ok(invalid_config));
-        assert!(signature.1.is_none());
+        assert_eq!(signature.config_raw.as_deref(), Ok(invalid_config));
+        assert!(signature.theme_raw.is_none());
         assert!(matches!(invalid, Err(ConfigError::Decode(_))));
         assert_eq!(fs::read_to_string(store.path()).unwrap(), invalid_config);
 
@@ -4531,7 +4609,7 @@ mod tests {
         invalid.typography.sender_weight = Some(901);
         assert!(store.save(&invalid).is_err());
         assert_eq!(fs::read(store.path()).unwrap(), last_valid);
-        fs::write(store.path(), "[chat]\ntimestamp_format='unsupported'\n").unwrap();
+        publish_edit(store.path(), "[chat]\ntimestamp_format='unsupported'\n");
         assert!(
             updates
                 .recv_timeout(Duration::from_secs(2))
@@ -4540,7 +4618,7 @@ mod tests {
         );
         // Omitting all new fields restores their defaults, not the old custom
         // values retained in a previous watcher result.
-        fs::write(store.path(), "schema_version=1\n").unwrap();
+        publish_edit(store.path(), "schema_version=1\n");
         let restored = updates
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
@@ -4635,7 +4713,7 @@ mod tests {
                 .is_ok()
         );
         let oversized = format!("# {}\n", "x".repeat(MAX_CONFIG_BYTES as usize));
-        fs::write(store.path(), oversized).unwrap();
+        publish_edit(store.path(), oversized);
         assert!(matches!(
             updates.recv_timeout(Duration::from_secs(2)).unwrap(),
             Err(ConfigError::Input(InputError::TooLarge))
@@ -4644,7 +4722,7 @@ mod tests {
             store.load(),
             Err(ConfigError::Input(InputError::TooLarge))
         ));
-        fs::write(store.path(), &saved).unwrap();
+        publish_edit(store.path(), &saved);
         assert_eq!(
             updates
                 .recv_timeout(Duration::from_secs(2))
@@ -4895,7 +4973,7 @@ mod tests {
         // errors, with their exact bounded signature, never accepted defaults.
         fs::remove_file(store.path()).unwrap();
         let (signature, missing) = store.sample_with_theme_while_idle().unwrap();
-        assert_eq!(signature.0, Err(InputError::Missing));
+        assert_eq!(signature.config_raw, Err(InputError::Missing));
         assert!(matches!(
             missing,
             Err(ConfigError::Input(InputError::Missing))
@@ -4903,7 +4981,7 @@ mod tests {
         let invalid = "[geometry]\nfocus_width = 0\n";
         fs::write(store.path(), invalid).unwrap();
         let (signature, rejected) = store.sample_with_theme_while_idle().unwrap();
-        assert_eq!(signature.0.as_deref(), Ok(invalid));
+        assert_eq!(signature.config_raw.as_deref(), Ok(invalid));
         assert!(matches!(rejected, Err(ConfigError::Field { .. })));
         assert_eq!(fs::read_to_string(store.path()).unwrap(), invalid);
         assert!(matches!(store.load(), Err(ConfigError::Field { .. })));
@@ -4972,10 +5050,10 @@ mod tests {
         ] {
             assert!(toml::from_str::<Config>(raw).is_err(), "{raw}");
         }
-        fs::write(store.path(), &last_valid).unwrap();
+        publish_edit(store.path(), &last_valid);
         // Omitting every metric restores the built-in defaults, not the
         // values a previous watcher result carried.
-        fs::write(store.path(), "schema_version = 1\n").unwrap();
+        publish_edit(store.path(), "schema_version = 1\n");
         let restored = loop {
             let config = next().unwrap().config;
             if config != custom {
