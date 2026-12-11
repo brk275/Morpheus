@@ -70,13 +70,13 @@ def static_runtime():
 class ToolTests(unittest.TestCase):
     def test_official_pins_have_exact_identities(self):
         pins = C.pinned_tools()
-        self.assertEqual({p["asset_id"] for p in pins}, {699514588, 602435573})
+        self.assertEqual({p["asset_id"] for p in pins}, {817816807, 817812036})
         self.assertEqual(len({p["sha256"] for p in pins}), 2)
         expected = {
             "linuxdeploy-x86_64.AppImage":
-                "https://api.github.com/repos/linuxdeploy/linuxdeploy/releases/assets/699514588",
+                "https://api.github.com/repos/linuxdeploy/linuxdeploy/releases/assets/817816807",
             "linuxdeploy-plugin-appimage.AppImage":
-                "https://api.github.com/repos/linuxdeploy/linuxdeploy-plugin-appimage/releases/assets/602435573",
+                "https://api.github.com/repos/linuxdeploy/linuxdeploy-plugin-appimage/releases/assets/817812036",
         }
         self.assertEqual({pin["cache_name"]: C.tool_download_url(pin) for pin in pins}, expected)
         original = json.loads((ROOT / "packaging/linux/appimage-tools.json").read_text())
