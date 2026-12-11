@@ -92,22 +92,22 @@
     "/usr/bin/x86_64-linux-gnu-addr2line": {
       "bytes": 31440,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "a116f9e176f9f1ef6e2ab31ad41bacb9d2571b479725ebdfe10fb9cb70aa9e53"
+      "sha256": "771501e95788e7b66e822736db287d13321732882f509bbbbd84568b10136453"
     },
     "/usr/bin/x86_64-linux-gnu-ar": {
       "bytes": 55792,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "6452af2eea333b8c65e1adb92964fc8f97863ab003fa13f9d12bff5345cd7dbe"
+      "sha256": "b915d4505160f07a77be56ae2a8d50b9df4a4a8b2875c81fc00ec79470054eac"
     },
     "/usr/bin/x86_64-linux-gnu-as": {
       "bytes": 745768,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "21aff249b692b5c31a44007491f922dcb49f41323e362c57d2ada3f52eddb7f0"
+      "sha256": "bdf8b7e09a08c8923151a2faacb93c489f712bad4d523978b357342f2bfb193c"
     },
     "/usr/bin/x86_64-linux-gnu-c++filt": {
       "bytes": 22800,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "2c11b66c0fad24afc649517f890eaa8a6a4d4dceb1d613c5631bb96ff09352b4"
+      "sha256": "a881d969d41d61f2b79e0c206b03d8b3ab1b0293dbb31f845f278a02c745d34b"
     },
     "/usr/bin/x86_64-linux-gnu-cpp-13": {
       "bytes": 1027128,
@@ -117,12 +117,12 @@
     "/usr/bin/x86_64-linux-gnu-dwp": {
       "bytes": 1961344,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "b4c1bbd491718b74d93a384297728a8c242c62cd040187adc78355b736548553"
+      "sha256": "cb6b1b2fcf8e6b0d78f87ea2538b7542106ce2f292a57dd9f2b11b5e8aef6cc4"
     },
     "/usr/bin/x86_64-linux-gnu-elfedit": {
       "bytes": 35552,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "c246c9722b60da558f104f8c517c760401bf995c9d4916954c0055a45e8bdb03"
+      "sha256": "98a56cea6a29e6998f93c52242774aa1ed86dc3a8d572f47a515ff9f56e5556b"
     },
     "/usr/bin/x86_64-linux-gnu-gcc-13": {
       "bytes": 1023032,
@@ -162,12 +162,12 @@
     "/usr/bin/x86_64-linux-gnu-gp-archive": {
       "bytes": 162336,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "c3264d9d4b4ce229bcbac43db09e16b57cae242226b449b7327637fe0660c6fb"
+      "sha256": "02a7afcd94ac8f3d644df42923b1ba368466022417daa8231ca918765d6adb8b"
     },
     "/usr/bin/x86_64-linux-gnu-gp-collect-app": {
       "bytes": 178552,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "1b12058e818536a7c9febf81d621acf182d261f8464b1aee5d745be5dfcfa2b2"
+      "sha256": "e70e1115152f38aeecc6632f64ae1f3fa95d09312beea6951a55a4f6c1ae8c29"
     },
     "/usr/bin/x86_64-linux-gnu-gp-display-html": {
       "bytes": 641937,
@@ -177,32 +177,32 @@
     "/usr/bin/x86_64-linux-gnu-gp-display-src": {
       "bytes": 153960,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "ba224f01f3c51400529841b905bcf69ec8087b1cf9d2c96ed062d8b43984c6d8"
+      "sha256": "f409cbe94e8a959cc2d3b7103ec10517e61335c311010a66fe28adc3c94968ba"
     },
     "/usr/bin/x86_64-linux-gnu-gp-display-text": {
       "bytes": 297336,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "2d7e0d598c873dc2b7735edc49309b7fab9db821cbb749b5ab8d62d1b9b66112"
+      "sha256": "88ded474c3480b9811ac7700ae927f4fbfe8b48757f3f044257962ce68281346"
     },
     "/usr/bin/x86_64-linux-gnu-gprof": {
       "bytes": 102184,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "71796a26dca3349994b73462bfb49980c05d6181f62c42d6e2c97aed1108a5a0"
+      "sha256": "36662197e3acd96528d0e1f5038bbe4671cc6a4318e70e2b706bbabc7da27b9f"
     },
     "/usr/bin/x86_64-linux-gnu-gprofng": {
       "bytes": 141672,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "91e03573aeedded12a3b80e96ba28316968a8a86af78f0434cd7e87b7691df62"
+      "sha256": "f959f7e87a53d622cbb63d36b0542d42ca722bd80632f29bad7584a5aaaf2ddf"
     },
     "/usr/bin/x86_64-linux-gnu-ld.bfd": {
       "bytes": 1359128,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "e9ceb054c12207970f2726dfc07e9a66b411602748628baf27399f02a9bbb31b"
+      "sha256": "53573e462af34c7f18048f8f497cc1c8ce586ce398148f40e222d33b58459abb"
     },
     "/usr/bin/x86_64-linux-gnu-ld.gold": {
       "bytes": 3218592,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "1083eca2c464601fae4b561b1c240e7f787543261891229eebe0b112801c1e13"
+      "sha256": "98eadcd3d6439023eddc652729fa9eff59991f06eea06a5a8fbc293b0d5a6021"
     },
     "/usr/bin/x86_64-linux-gnu-lto-dump-13": {
       "bytes": 29352592,
@@ -212,42 +212,42 @@
     "/usr/bin/x86_64-linux-gnu-nm": {
       "bytes": 44544,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "3708df3d7ce16e2c1dcdcd722784ae382d4d582276a71ab7bbe2d542f5621202"
+      "sha256": "2d9ac0fb1f41351fcb82b6b50ed16fd1ff96cc75fca505f89691eafec3548784"
     },
     "/usr/bin/x86_64-linux-gnu-objcopy": {
       "bytes": 166536,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "9276e918e3c26d3aa7ef9dd2232cd8ac692f03d3c1f270bfa5144a2b5492b713"
+      "sha256": "c9d5437aeae8c033355015e87797dd81bbe8c9eef3fd332d4a1fd61af04adba2"
     },
     "/usr/bin/x86_64-linux-gnu-objdump": {
       "bytes": 390848,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "325c4205a4c658a9d1e1ebc469ae55975a2b897a3d3c1e79d9b158612d37f745"
+      "sha256": "d7b5d43b2cf4578dfbadf908379ed01ad62af37b3e10f9a73382ef16b8488057"
     },
     "/usr/bin/x86_64-linux-gnu-ranlib": {
       "bytes": 55792,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "60254978b8ee2c1b21b41d16a18a621dbbcc72e43eb2fa9f916818256c77e9ee"
+      "sha256": "0593498945113466892cff38f6a2b5b63357579202cc1ddcc3d230f5872200a8"
     },
     "/usr/bin/x86_64-linux-gnu-readelf": {
       "bytes": 789280,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "64c58e15274bbbb5153f31078e455e9e77ee5f51489e709bba5bb788ce9df2b0"
+      "sha256": "b48f244581a13e9dc20f2a4760a3e4236e9752e251553b6b33e566809fd469c9"
     },
     "/usr/bin/x86_64-linux-gnu-size": {
       "bytes": 31184,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "ac2e5c6a62140912c3f36d5b65e12465eb75df372d81093a387a949a7d105fa9"
+      "sha256": "74b2304c04b61255539dba9d536bd3ae5b45405f84a709f0491d6b1cb64d417a"
     },
     "/usr/bin/x86_64-linux-gnu-strings": {
       "bytes": 35440,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "04c76ab1b6e5039c321259351e8d576a597f60c45e41ff543dda5c8680256039"
+      "sha256": "6ddc9ee846fe1c2dc206b7ef0a35401a5bac3ae3b4dfde5447d18f897fb2241f"
     },
     "/usr/bin/x86_64-linux-gnu-strip": {
       "bytes": 166568,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "0d980587ada7ab12193f39271f060d5663aa2f289b0e80d2a0274ce7306e4e42"
+      "sha256": "aca52b90d6de6a8798cb1a1e5bca9b09d0f49746400597d5936dca4bb5aa7e84"
     },
     "/usr/include/asm-generic/bitsperlong.h": {
       "bytes": 1023,
@@ -2310,14 +2310,14 @@
       "sha256": "bb5b3109a5bfc37335fa3231fd668e7236a988697e338ddf589fbf2cb6db1eec"
     },
     "/usr/lib/x86_64-linux-gnu/libbfd-2.42-system.so": {
-      "bytes": 1479888,
+      "bytes": 1479920,
       "package": "libbinutils",
-      "sha256": "11f084bc6ff5fc64e91c0b6422040fab1245419e7ff29560a95c1176ce1b9ff4"
+      "sha256": "89b33325c21fc4dc08cdf0e8099a49aa9ecd47a79cf8f8c0ee269b9bb51deeb3"
     },
     "/usr/lib/x86_64-linux-gnu/libopcodes-2.42-system.so": {
       "bytes": 911656,
       "package": "libbinutils",
-      "sha256": "ae25756860f6974663c19bf9b32e6f88f42db266384fc1264f233c6c2f3a3d75"
+      "sha256": "a0175af84be2d47f2b262fe3406881aad012fb681cce40d6cd55ee57a16d0ca2"
     },
     "/usr/libexec/gcc/x86_64-linux-gnu/13/cc1": {
       "bytes": 30487984,
@@ -3246,10 +3246,10 @@
     {
       "hashed_input_files": 23,
       "package": "binutils-x86-64-linux-gnu",
-      "sha256": "1e510a15f30208d39edcd840e48f26a77bbca7c417805eeccb1e3f7de198ef29",
-      "size": 2462744,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/b/binutils/binutils-x86-64-linux-gnu_2.42-4ubuntu2.10_amd64.deb",
-      "version": "2.42-4ubuntu2.10"
+      "sha256": "693b6f0278e4627105579535c3ecb6d2594d7b89c25cd2946d499c575a319acb",
+      "size": 2462858,
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/b/binutils/binutils-x86-64-linux-gnu_2.42-4ubuntu2.11_amd64.deb",
+      "version": "2.42-4ubuntu2.11"
     },
     {
       "hashed_input_files": 2,
@@ -3280,7 +3280,7 @@
       "package": "linux-libc-dev",
       "sha256": "fec8e4a308c03cd98dace67370a8d5a8031c36741796065c9f6e3f9548ab0cd2",
       "size": 1595188,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/l/linux/linux-libc-dev_6.8.0-147.147_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261110T000000Z/pool/main/l/linux/linux-libc-dev_6.8.0-147.147_amd64.deb",
       "version": "6.8.0-147.147"
     },
     {
@@ -3294,10 +3294,10 @@
     {
       "hashed_input_files": 0,
       "package": "binutils-common",
-      "sha256": "d136073f5e2153f3df11c1d08d66727b9466b28ff483f50085f14bbe3464b5ee",
-      "size": 240286,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/b/binutils/binutils-common_2.42-4ubuntu2.10_amd64.deb",
-      "version": "2.42-4ubuntu2.10"
+      "sha256": "8f1c43b47462f3afcf2d68fe444ecbe301272aac76139442204f5afd2ca48f54",
+      "size": 241056,
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/b/binutils/binutils-common_2.42-4ubuntu2.11_amd64.deb",
+      "version": "2.42-4ubuntu2.11"
     },
     {
       "hashed_input_files": 0,
@@ -3310,10 +3310,10 @@
     {
       "hashed_input_files": 2,
       "package": "libbinutils",
-      "sha256": "064dce00ce94e1fc2d33779cb0071088f4c8aac79e85345f2e78a020f7d14699",
-      "size": 576834,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/b/binutils/libbinutils_2.42-4ubuntu2.10_amd64.deb",
-      "version": "2.42-4ubuntu2.10"
+      "sha256": "db89b9cbe748872d98619c7b24adcf5c4ec2ea71f10e4695c2d0ffef7c52412b",
+      "size": 577684,
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/b/binutils/libbinutils_2.42-4ubuntu2.11_amd64.deb",
+      "version": "2.42-4ubuntu2.11"
     }
   ],
   "schema": 1
