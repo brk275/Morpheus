@@ -1,5 +1,6 @@
 """Fixed public reduction only: no native commands, subprocesses or services."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -200,6 +201,46 @@ class ProgressTests(unittest.TestCase):
         for line in unknown:
             with self.subTest(line=line[:96]):
                 self.assertEqual(D._app_process_marker_codes(line + b"\n"), {"status": "unknown", "codes": []})
+
+    def test_refcell_public_line_excludes_name_id_prefix_and_column(self):
+        path = b"crates/morpheus-rtc/src/linux_portal.rs"
+        expected = hashlib.sha256(b"MORPHEUS_REFCELL_CALLSITE_V1\0repo\0" + path + b"\0" + b"653").hexdigest()
+        for prefix, name, column in ((b"", b"private", b"17"),
+                                     (b"/home/runner/work/Morpheus/Morpheus/", b"main", b"4")):
+            data = b"thread '" + name + b"' (761) panicked at " + prefix + path + b":653:" + column + b":\nRefCell already borrowed\n"
+            result = D._app_process_marker_codes(data)
+            self.assertEqual(result["refcell_callsite"], {"origin": "repo", "sha256": expected})
+            self.assertNotIn("private", json.dumps(result))
+
+    def test_refcell_registry_and_rustc_are_exact(self):
+        for origin, prefix, key in (
+            ("registry", b"/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/", b"rusqlite-0.40.2/src/lib.rs"),
+            ("rustc", b"/rustc/", b"b940084d7eb6a299eb4bfeb8e34901bc051e7ac4/library/core/src/cell.rs"),
+        ):
+            frame = b"thread 'fixture' (12) panicked at " + prefix + key + b":1:2:"
+            digest = hashlib.sha256(b"\0".join((b"MORPHEUS_REFCELL_CALLSITE_V1", origin.encode(), key, b"1"))).hexdigest()
+            self.assertEqual(D._public_refcell_callsite(frame), {"origin": origin, "sha256": digest})
+
+    def test_refcell_unknown_coordinates_never_hashed(self):
+        path = b"crates/morpheus-rtc/src/linux_portal.rs"
+        with mock.patch.object(D.hashlib, "sha256", side_effect=AssertionError):
+            for location in (b"/private/" + path + b":1:1:", path + b":0:1:", path + b":01:1:",
+                             path + b":999999:1:", path + b":1:0:", b"../" + path + b":1:2:",
+                             b"rusqlite-0.40.2/src/lib.rs:1:1:", b"crates/secret.rs:2:3:",
+                             b"/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rusqlite-0.40.2/src/private.rs:1:1:"):
+                self.assertIsNone(D._public_refcell_callsite(b"thread 'x' (5) panicked at " + location))
+
+    def test_refcell_ambiguous_or_incomplete_pair_has_no_site(self):
+        frame = b"thread 'x' (5) panicked at crates/morpheus-rtc/src/linux_portal.rs:2:3:\n"
+        panic = b"RefCell already mutably borrowed\n"
+        for data in (frame, frame + panic[:-1], frame + b"gap\n" + panic, (frame + panic) * 2,
+                     frame + panic + panic, frame + b"\x00\n" + panic):
+            self.assertNotIn("refcell_callsite", D._app_process_marker_codes(data))
+
+    def test_refcell_public_repo_line_bounds_match_checkout(self):
+        for key, limit in D._PUBLIC_SOURCE_LINES["repo"].items():
+            data = (ROOT / key).read_bytes()
+            self.assertEqual(limit, data.count(b"\n") + int(bool(data) and not data.endswith(b"\n")), key)
 
     def test_refcell_thread_context_is_exact_unique_complete_and_private(self):
         frame = b"\nthread '%s' (1234) panicked at /PRIVATE_SOURCE/a.rs:123:45:\n"
