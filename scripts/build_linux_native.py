@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packaging/linux"))
 sys.path.insert(0, str(ROOT / "scripts"))
 import appimage_client as client
-from appimage_process import OwnedRunner, download
+from appimage_process import CommandFailure, OwnedRunner, download_package_input
 import element_process_namespace as containment
 
 
@@ -47,6 +47,39 @@ def clean_environment(environment):
     return result
 
 
+# Only fixed exit codes cross the private namespace. Never parse command logs
+# or return a child exception, URL, path or response body to the CI console.
+_INPUTS = ("dsc", "original", "debian", "patch")
+_FAILURES = ("input", "deadline", "exit", "pipe", "output", "cleanup", "http_forbidden",
+             "http_not_found", "http_rate_limited", "http_unavailable", "http_rejected",
+             "download_transport", "download_tls")
+_DOWNLOAD_CODES = {40 + i * len(_FAILURES) + j: (key, reason)
+                   for i, key in enumerate(_INPUTS) for j, reason in enumerate(_FAILURES)}
+
+
+class NativeInputFailure(RuntimeError):
+    def __init__(self, key, reason):
+        self.code = next((code for code, pair in _DOWNLOAD_CODES.items()
+                          if pair == (key, reason)), 1)
+        super().__init__("Native PipeWire input unavailable")
+
+
+def fetch_inputs(runner, prefix, environment):
+    def fetch(key, url, digest, maximum, size=None):
+        try:
+            return download_package_input(
+                runner, url=url, maximum=maximum, expected_size=size, expected_sha256=digest,
+                root=prefix, environment=environment, stage="download-pipewire-" + key)
+        except CommandFailure as error:
+            raise NativeInputFailure(key, error.reason) from None
+
+    archives = {key: fetch(key, client.R.BASE_URL + name, digest, maximum)
+                for key, (name, digest, maximum) in client.R.ARCHIVES.items()}
+    patch = fetch("patch", "https://api.github.com/repos/PipeWire/pipewire/commits/" + client.R.COMMIT,
+                  client.R.UPSTREAM_PATCH_SHA256, 32768, 2181)
+    return archives, patch
+
+
 def prepare(prefix, *, variant):
     if variant != "native":
         raise client.PackageFailure("configuration")
@@ -54,12 +87,7 @@ def prepare(prefix, *, variant):
     prefix = client.private_directory(prefix)
     environment = clean_environment(os.environ)
     runner = BuildRunner(prefix / "command-logs")
-    archives = {key: download(runner, url=client.R.BASE_URL + name, maximum=maximum,
-                            expected_sha256=digest, root=prefix, environment=environment)
-                for key, (name, digest, maximum) in client.R.ARCHIVES.items()}
-    patch = download(runner, url="https://api.github.com/repos/PipeWire/pipewire/commits/" + client.R.COMMIT,
-                     maximum=32768, expected_sha256=client.R.UPSTREAM_PATCH_SHA256,
-                     root=prefix, environment=environment)
+    archives, patch = fetch_inputs(runner, prefix, environment)
     stage, metadata = client.prepare_client(prefix, archives, patch, runner.run, variant=variant)
     receipt = client.build_receipt(stage, metadata, variant=variant)
     # This is a private source-build receipt, not a deployed-library identity.
@@ -127,7 +155,10 @@ def main():
         raise client.PackageFailure("input")
     if args.inside:
         containment.assert_contained()
-        prepare(prefix, variant=args.variant)
+        try:
+            prepare(prefix, variant=args.variant)
+        except NativeInputFailure as error:
+            return error.code
         return 0
     prefix.mkdir(mode=0o700)  # Refuse any old directory, alias or reused prefix.
     client.private_directory(prefix)
@@ -153,6 +184,9 @@ def main():
             finally:
                 containment.stop_owned(process)
         if status:
+            if status in _DOWNLOAD_CODES:
+                key, reason = _DOWNLOAD_CODES[status]
+                print(f"Native PipeWire download failed ({key}, {reason})", file=sys.stderr)
             raise client.PackageFailure("command")
         receipt = prefix / "stage/build-client.txt"
         client.read_regular(receipt, 4096)
