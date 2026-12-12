@@ -3,7 +3,6 @@
 //! camera or screen capture call is stuck inside its platform backend.
 
 use std::{
-    collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex as StdMutex, OnceLock,
@@ -176,12 +175,21 @@ impl CaptureStop {
         gate.paused
     }
 
-    fn push_if_active<T>(&self, push: impl FnOnce() -> T) -> Option<T> {
+    // Snapshot before the blocking device read. Never hold the push lock during capture.
+    fn capture_epoch(&self) -> Option<u64> {
         let gate = self
             .push_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if gate.paused || self.requested() || !self.transmission_allowed() {
+        (!gate.paused && !self.requested() && self.transmission_allowed()).then_some(gate.epoch)
+    }
+
+    fn push_if_active<T>(&self, epoch: u64, push: impl FnOnce() -> T) -> Option<T> {
+        let gate = self
+            .push_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if gate.paused || gate.epoch != epoch || self.requested() || !self.transmission_allowed() {
             None
         } else {
             Some(push())
@@ -274,6 +282,7 @@ pub(crate) enum Captured {
     Frame {
         kind: CaptureKind,
         generation: u64,
+        epoch: u64,
         frame: VideoFrame,
     },
     Failed {
@@ -356,8 +365,6 @@ pub(crate) struct LocalVideoSession {
     /// keeps running, so resuming never reopens a device or asks for a new
     /// screen selection.
     transmission_pause: Option<TransmissionPauseToken>,
-    /// Source-ready and failure reports found while discarding stale frames.
-    deferred: VecDeque<Captured>,
 }
 
 impl LocalVideoSession {
@@ -385,7 +392,6 @@ impl LocalVideoSession {
             stop,
             active_workers,
             transmission_pause: None,
-            deferred: VecDeque::new(),
         }
     }
 
@@ -434,16 +440,8 @@ impl LocalVideoSession {
             return;
         }
         self.transmission_pause = None;
-        // Frames queued before the resume are stale; never replay them after
-        // a reconnect. The queue is bounded, so this drains at most a few.
-        for _ in 0..CAPTURE_QUEUE {
-            let Ok(event) = self.frames.try_recv() else {
-                break;
-            };
-            if !matches!(event, Captured::Frame { .. }) {
-                self.deferred.push_back(event);
-            }
-        }
+        // A read begun before the pause can finish after resume. Reject stale
+        // frames by epoch at consumption, keeping source and failure events in order.
         for slot in [&mut self.camera, &mut self.screen] {
             // The first-frame budget restarts; frames were withheld.
             if slot.started.is_some() {
@@ -467,9 +465,6 @@ impl LocalVideoSession {
     }
 
     pub(crate) async fn next_event(&mut self) -> LocalVideoEvent {
-        if let Some(event) = self.deferred.pop_front() {
-            return LocalVideoEvent::Frame(event);
-        }
         if self.commands_open {
             tokio::select! {
                 command = self.commands.recv() => match command {
@@ -515,9 +510,10 @@ impl LocalVideoSession {
             LocalVideoEvent::Frame(Captured::Frame {
                 kind,
                 generation,
+                epoch,
                 frame,
             }) => {
-                self.handle_frame(rtc, room_id, kind, generation, frame)
+                self.handle_frame(rtc, room_id, kind, generation, epoch, frame)
                     .await;
             }
             LocalVideoEvent::Frame(Captured::Failed {
@@ -778,10 +774,10 @@ impl LocalVideoSession {
         room_id: &str,
         kind: CaptureKind,
         generation: u64,
+        epoch: u64,
         frame: VideoFrame,
     ) {
-        if self.stop.requested()
-            || self.transmission_paused()
+        if self.stop.capture_epoch() != Some(epoch)
             || self.slot(kind).generation != generation
             || self.slot(kind).stop.is_none()
         {
@@ -837,7 +833,7 @@ impl LocalVideoSession {
         }) {
             return;
         }
-        let Some(result) = self.stop.push_if_active(|| {
+        let Some(result) = self.stop.push_if_active(epoch, || {
             self.slot(kind)
                 .publication
                 .as_ref()
@@ -1028,6 +1024,11 @@ fn capture_loop(
     }
     while !cancelled() {
         let started = Instant::now();
+        let epoch = call_stop.capture_epoch();
+        // Waiting for the push lock can race a stop or latch authorization loss.
+        if cancelled() {
+            break;
+        }
         let frame = match &mut device {
             Device::Camera(camera) => camera.next_frame()?,
             Device::Screen(screen) => {
@@ -1037,13 +1038,16 @@ fn capture_loop(
         if cancelled() {
             break;
         }
-        match sender.try_send(Captured::Frame {
-            kind,
-            generation,
-            frame,
-        }) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => break,
+        if let Some(epoch) = epoch {
+            match sender.try_send(Captured::Frame {
+                kind,
+                generation,
+                epoch,
+                frame,
+            }) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+            }
         }
         if let Some(wait) = interval.checked_sub(started.elapsed()) {
             thread::sleep(wait);
@@ -1062,10 +1066,10 @@ mod tests {
         let observed = current.clone();
         let stop = CaptureStop::default();
         assert!(stop.bind_authorization(move || observed.load(Ordering::SeqCst)));
-        assert_eq!(stop.push_if_active(|| 7), Some(7));
+        assert_eq!(stop.push_if_active(0, || 7), Some(7));
         current.store(false, Ordering::SeqCst);
         assert_eq!(
-            stop.push_if_active(|| panic!("revoked frame was pushed")),
+            stop.push_if_active(0, || panic!("revoked frame was pushed")),
             None::<()>
         );
         let (sender, _) = mpsc::channel(1);
@@ -1090,10 +1094,26 @@ mod tests {
         let stop = CaptureStop::default();
         stop.bind_transmission_gate(move || gate.load(Ordering::SeqCst));
         // No session pauses here: the push boundary reads the gate itself.
-        assert_eq!(stop.push_if_active(|| ()), None);
+        assert_eq!(stop.push_if_active(0, || ()), None);
         assert!(!stop.requested(), "a transient loss must not stop capture");
         open.store(true, Ordering::SeqCst);
-        assert_eq!(stop.push_if_active(|| 7), Some(7));
+        assert_eq!(stop.push_if_active(0, || 7), Some(7));
+    }
+
+    #[test]
+    fn reconnect_discards_reads_started_before_or_during_pause() {
+        let stop = CaptureStop::default();
+        let before = stop.capture_epoch().unwrap();
+        let pause = stop.pause_transmission(|| {});
+        assert_eq!(stop.capture_epoch(), None);
+        assert!(stop.resume_transmission(pause, || {}));
+        assert_eq!(stop.push_if_active(before, || 1), None);
+        let fresh = stop.capture_epoch().unwrap();
+        assert_ne!(fresh, before);
+        assert_eq!(stop.push_if_active(fresh, || 2), Some(2));
+        stop.request();
+        assert_eq!(stop.capture_epoch(), None);
+        assert_eq!(stop.push_if_active(fresh, || 3), None);
     }
 
     #[test]
@@ -1104,7 +1124,7 @@ mod tests {
         let pusher = {
             let stop = Arc::clone(&stop);
             thread::spawn(move || {
-                stop.push_if_active(|| {
+                stop.push_if_active(0, || {
                     entered_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                 })
@@ -1122,18 +1142,18 @@ mod tests {
         release_tx.send(()).unwrap();
         assert_eq!(pusher.join().unwrap(), Some(()));
         let first = pauser.join().unwrap();
-        assert_eq!(stop.push_if_active(|| ()), None);
+        assert_eq!(stop.push_if_active(first.0, || ()), None);
 
         // Only the newest pause can resume, and Leave dominates any resume.
         let second = stop.pause_transmission(|| {});
         assert!(!stop.resume_transmission(first, || panic!("stale resume unmuted")));
-        assert_eq!(stop.push_if_active(|| ()), None);
+        assert_eq!(stop.push_if_active(second.0, || ()), None);
         assert!(stop.resume_transmission(second, || {}));
-        assert_eq!(stop.push_if_active(|| 7), Some(7));
+        assert_eq!(stop.push_if_active(second.0, || 7), Some(7));
         let third = stop.pause_transmission(|| {});
         stop.request();
         assert!(!stop.resume_transmission(third, || panic!("resumed after Leave")));
-        assert_eq!(stop.push_if_active(|| ()), None);
+        assert_eq!(stop.push_if_active(third.0, || ()), None);
     }
 
     #[test]
