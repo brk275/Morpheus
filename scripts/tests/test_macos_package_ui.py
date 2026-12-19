@@ -936,13 +936,55 @@ class ProfileLifecycleTests(unittest.TestCase):
 
 
 class TraversalTests(unittest.TestCase):
-    def test_unowned_root_or_errored_root_is_not_a_tree(self):
-        for root in (node(0, pid=1, role="AXApplication", parent=-1), node(0, role="AXApplication", parent=-1, error=True)):
+    def test_unowned_root_is_fatal_even_when_its_attributes_are_unreadable(self):
+        for unreadable in (False, True):
+            root = node(0, pid=1, role="AXApplication", parent=-1, error=unreadable)
             instance, _, diagnostics = driver([{"ok": True, "nodes": [root], "bounded": False}])
-            with self.subTest(root=root), self.assertRaises(ui.DiagnosticFailure) as error:
+            with self.subTest(error=unreadable), self.assertRaises(ui.DiagnosticFailure) as error:
                 list(instance.nodes())
             self.assertEqual(error.exception.code, "bridge_invalid")
             self.assertFalse(diagnostics.value["ax_root_seen"])
+            self.assertEqual(diagnostics.value["incomplete_passes"], 0)
+
+    def test_owned_root_read_error_never_proves_a_matching_control(self):
+        for matching_child in (False, True):
+            root = node(0, role="AXApplication", parent=-1, error=True)
+            children = [node(1, "Homeserver URL", role="AXTextField")] if matching_child else []
+            instance, bridge, diagnostics = driver([
+                {"ok": True, "nodes": [root, *children], "bounded": False}])
+            with self.subTest(matching_child=matching_child), self.assertRaises(ui.IncompleteTraversal):
+                instance.find("Homeserver URL")
+            self.assertFalse(diagnostics.value["ax_root_seen"])
+            self.assertEqual(diagnostics.value["incomplete_passes"], 1)
+            self.assertEqual([command["op"] for command in bridge.commands], ["snapshot"])
+
+    def test_owned_root_read_error_retries_only_until_a_complete_snapshot(self):
+        root = node(0, role="AXApplication", parent=-1, error=True)
+        failed = {"ok": True, "nodes": [root], "bounded": False}
+        complete = snapshot(node(1, "Homeserver URL", role="AXTextField"))
+        instance, bridge, diagnostics = driver([failed, complete])
+        with patch.object(ui.time, "sleep"):
+            found = instance.wait("Homeserver URL")
+        self.assertEqual(found.id, 1)
+        self.assertTrue(diagnostics.value["ax_root_seen"])
+        self.assertEqual(diagnostics.value["incomplete_passes"], 1)
+        self.assertEqual([command["op"] for command in bridge.commands], ["snapshot", "snapshot"])
+
+    def test_owned_root_read_error_still_expires_without_any_action(self):
+        root = node(0, role="AXApplication", parent=-1, error=True)
+        failed = {"ok": True, "nodes": [root], "bounded": False}
+        clock = Clock(0)
+        with patch.object(ui.time, "monotonic", side_effect=clock):
+            instance, bridge, diagnostics = driver([failed])
+            def advance(_seconds):
+                clock.now = 1
+            with patch.object(ui.time, "sleep", side_effect=advance), \
+                    self.assertRaises(ui.DiagnosticFailure) as error:
+                instance.wait_for(lambda: instance.find("Homeserver URL"), seconds=1)
+        self.assertEqual(error.exception.code, "wait_timeout")
+        self.assertFalse(diagnostics.value["ax_root_seen"])
+        self.assertEqual(diagnostics.value["incomplete_passes"], 1)
+        self.assertEqual([command["op"] for command in bridge.commands], ["snapshot"])
 
     def test_unowned_node_is_skipped_and_marks_the_pass_incomplete(self):
         instance, _, diagnostics = driver([snapshot(node(1, "Homeserver URL", role="AXTextField"), node(2, "Other app", pid=5))])
@@ -1124,10 +1166,11 @@ class FocusAndKeyTests(unittest.TestCase):
         self.assertIn({"op": "focus", "id": 1}, bridge.commands)
 
     def test_settings_scale_control_is_reached_by_bounded_tabs_before_its_label_is_queried(self):
-        focused = [focused_reply(name) for name in ["Open settings", "Open settings", "Open settings", "Dark theme",
+        focused = [focused_reply(name) for name in ["Open settings", "Open settings", "Open settings", "Open settings", "Dark theme",
                                                     "Dark theme", "Decrease font scale", "Decrease font scale",
                                                     "Increase font scale", "Increase font scale", "Increase font scale"]]
         instance, bridge, _ = driver([snapshot(node(1, "Open settings", role="AXButton")),
+                                      snapshot(node(1, "Search settings", role="AXTextField")),
                                       snapshot(node(1, "110% · text throughout the app", role="AXStaticText", name_source="value")),
                                       snapshot(node(1, "120% · text throughout the app", role="AXStaticText", name_source="value"))],
                                      focused=focused)
@@ -1138,11 +1181,81 @@ class FocusAndKeyTests(unittest.TestCase):
         last_tab = len(ops) - 1 - ops[::-1].index({"op": "key", "key": "Tab"})
         self.assertFalse(any(command["op"] == "snapshot" for command in ops[first_tab:last_tab + 1]))
 
+    def test_settings_open_waits_for_destination_mount_and_exact_owned_trigger_without_input(self):
+        replies = [focused_reply("Open settings"), focused_reply("Open settings"),
+                   focused_reply("", owned=False, present=False),
+                   focused_reply("Open settings", truncated=True), focused_reply("Open settings"),
+                   focused_reply("Open settings"), focused_reply("Open settings"),
+                   focused_reply("Increase font scale"), focused_reply("Increase font scale"),
+                   focused_reply("Increase font scale")]
+        pending_observations = []
+        def focused(call):
+            if 2 <= call <= 4:
+                pending_observations.append(call)
+                self.assertEqual([command["key"] for command in bridge.commands
+                                  if command["op"] == "key"], ["Return"])
+            return replies[call]
+
+        clock = Clock(0)
+        with patch.object(ui.time, "monotonic", clock), \
+                patch.object(ui.time, "sleep", side_effect=lambda seconds: setattr(clock, "now", clock.now + seconds)):
+            instance, bridge, _ = driver(
+                [snapshot(node(1, "Open settings", role="AXButton")),
+                 snapshot(),
+                 snapshot(node(1, "Search settings", role="AXButton")),
+                 snapshot(node(1, "Search settings", role="AXTextField")),
+                 snapshot(node(1, "110% · text throughout the app", role="AXStaticText", name_source="value")),
+                 snapshot(node(1, "120% · text throughout the app", role="AXStaticText", name_source="value"))],
+                focused=focused)
+            ui.appearance_keyboard(instance)
+        self.assertEqual(pending_observations, [2, 3, 4])
+        first_tab = bridge.commands.index({"op": "key", "key": "Tab"})
+        self.assertEqual(sum(command["op"] == "snapshot" for command in bridge.commands[:first_tab]), 4)
+        self.assertEqual([command for command in bridge.commands if command["op"] == "focus"],
+                         [{"op": "focus", "id": 1}])
+        self.assertEqual([command["key"] for command in bridge.commands if command["op"] == "key"],
+                         ["Return", "Tab", "Space"])
+
+    def test_settings_open_foreign_focus_fails_without_another_key(self):
+        instance, bridge, diagnostics = driver(
+            [snapshot(node(1, "Open settings", role="AXButton")),
+             snapshot(node(1, "Search settings", role="AXTextField"))],
+            focused=[focused_reply("Open settings"), focused_reply("Open settings"),
+                     focused_reply("Open settings", owned=False)])
+        with self.assertRaises(ui.DiagnosticFailure) as error:
+            ui.appearance_keyboard(instance)
+        self.assertEqual(error.exception.code, "focus_unowned")
+        self.assertEqual(diagnostics.value["appearance_stage"], "open_settings")
+        self.assertEqual([command["key"] for command in bridge.commands if command["op"] == "key"],
+                         ["Return"])
+
+    def test_settings_open_wait_keeps_existing_wait_and_acceptance_deadlines(self):
+        for acceptance_left, expected in ((180, "wait_timeout"), (0.15, "deadline")):
+            clock = Clock(0)
+            with self.subTest(expected=expected), patch.object(ui, "WAIT_SECONDS", 0.3), \
+                    patch.object(ui.time, "monotonic", clock), \
+                    patch.object(ui.time, "sleep", side_effect=lambda seconds: setattr(clock, "now", clock.now + seconds)):
+                instance, bridge, diagnostics = driver(
+                    [snapshot(node(1, "Open settings", role="AXButton")),
+                     snapshot(node(1, "Search settings", role="AXTextField"))],
+                    focused=lambda call: focused_reply("Open settings") if call < 2
+                        else focused_reply("", owned=False, present=False))
+                diagnostics.deadline = clock.now + acceptance_left
+                with self.assertRaises(ui.DiagnosticFailure) as error:
+                    ui.appearance_keyboard(instance)
+                self.assertEqual(error.exception.code, expected)
+                self.assertLessEqual(clock.now, 0.3 + 1e-9)
+                self.assertEqual(diagnostics.value["appearance_stage"], "open_settings")
+                self.assertEqual([command["key"] for command in bridge.commands if command["op"] == "key"],
+                                 ["Return"])
+
     def test_unreachable_scale_control_fails_within_the_tab_bound(self):
         def focused(call):
-            return focused_reply("Open settings" if call == 0 else f"Control {call}")
+            return focused_reply("Open settings" if call < 3 else f"Control {call}")
 
-        instance, bridge, _ = driver([snapshot(node(1, "Open settings", role="AXButton"))], focused=focused)
+        instance, bridge, _ = driver(
+            [snapshot(node(1, "Open settings", role="AXButton")),
+             snapshot(node(1, "Search settings", role="AXTextField"))], focused=focused)
         with self.assertRaises(ui.DiagnosticFailure) as error:
             ui.appearance_keyboard(instance)
         self.assertEqual(error.exception.code, "scale_unreachable")
@@ -1153,7 +1266,7 @@ class AccountMenuStageTests(unittest.TestCase):
     def test_each_native_menu_boundary_keeps_a_closed_failure_position(self):
         stages = ("menu_focus_trigger", "menu_open_return", "menu_close_escape",
                   "menu_reopen_space", "menu_tab_manage", "menu_open_manage",
-                  "menu_dialog_tabs", "menu_close_dialog")
+                  "menu_dialog_tab_add", "menu_dialog_backtab_done", "menu_close_dialog")
         for expected in stages:
             with self.subTest(stage=expected):
                 diagnostics = ui.Diagnostics({})
@@ -1184,6 +1297,8 @@ class AccountMenuStageTests(unittest.TestCase):
         instance.focused_name.return_value = "Manage accounts"
         ui.menu_keyboard(instance)
         self.assertEqual(diagnostics.value["step"], "menu_close_dialog")
+        self.assertEqual([entry.args[0] for entry in instance.key.call_args_list],
+                         ["Return", "Escape", "Space", "Return", "Tab", "ShiftTab", "Escape"])
         instance.expect_focus.assert_called_with("Account menu for ", prefix=True)
         instance.wait.assert_any_call("Manage accounts", role="AXButton")
         instance.find.return_value = None
@@ -1197,6 +1312,8 @@ class AccountMenuStageTests(unittest.TestCase):
 class AppearanceStageTests(unittest.TestCase):
     def test_failure_stage_survives_lower_level_operations_and_cleanup(self):
         cases = [("focus", "Open settings", "open_settings"),
+                 ("wait", "Search settings", "open_settings"),
+                 ("expect_focus", "Open settings", "open_settings"),
                  ("focused_name", None, "reach_scale"),
                  ("wait", "110% · text throughout the app", "read_seed_scale"),
                  ("key", "Space", "increase_scale"),
@@ -1208,7 +1325,7 @@ class AppearanceStageTests(unittest.TestCase):
                 instance.diagnostics = diagnostics
                 instance.focused_name.return_value = "Increase font scale"
 
-                def fail(*arguments):
+                def fail(*arguments, **keywords):
                     diagnostics.operation("node_name")
                     if argument is None or arguments == (argument,):
                         raise ui.DiagnosticFailure("wait_timeout")
@@ -2123,6 +2240,11 @@ class SwiftSourceTests(unittest.TestCase):
         loop = send_key.split("for transition in transitions {")[1]
         self.assertLess(loop.index("guard frontmostOwned(target.pid) else"), loop.index("event.postToPid(target.pid)"))
         self.assertEqual(send_key.count("postToPid("), 1)
+        self.assertIn("Transition(code: shiftCode, down: true, shifted: true)", send_key)
+        self.assertIn("Transition(code: shiftCode, down: false, shifted: false)", send_key)
+        self.assertIn("if transition.code == shiftCode {\n            event.type = .flagsChanged\n        }", loop)
+        self.assertLess(loop.index("event.type = .flagsChanged"), loop.index("event.postToPid(target.pid)"))
+        self.assertIn("event.flags = transition.shifted ? [.maskShift] : []", loop)
         self.assertNotIn("CGEventTapLocation", self.source)
         self.assertNotIn(".post(tap:", self.source)
         self.assertNotIn("CGEventPost(", self.source)

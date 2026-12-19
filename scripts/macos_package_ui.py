@@ -715,8 +715,9 @@ class MacUI:
         require_ui(all(node.id == index for index, node in enumerate(nodes)), "bridge_invalid")
         require_ui(bool(nodes) and nodes[0].parent == -1, "bridge_invalid")
         self.diagnostics.operation("node_owner")
-        require_ui(nodes[0].pid == self.pid and not nodes[0].error, "bridge_invalid")
-        self.diagnostics.value["ax_root_seen"] = True
+        require_ui(nodes[0].pid == self.pid, "bridge_invalid")
+        if not nodes[0].error:
+            self.diagnostics.value["ax_root_seen"] = True
         for node in nodes:
             self.diagnostics.operation("node_owner")
             if node.error or node.pid != self.pid:
@@ -877,9 +878,10 @@ def menu_keyboard(ui):
     ui.key("Return")
     ui.wait("Manage saved Matrix accounts")
     ui.expect_focus("Done")
-    ui.diagnostics.step("menu_dialog_tabs")
+    ui.diagnostics.step("menu_dialog_tab_add")
     ui.key("Tab")
     ui.expect_focus("Add account")
+    ui.diagnostics.step("menu_dialog_backtab_done")
     ui.key("ShiftTab")
     ui.expect_focus("Done")
     ui.diagnostics.step("menu_close_dialog")
@@ -892,6 +894,10 @@ def appearance_keyboard(ui):
     ui.diagnostics.appearance_stage("open_settings")
     ui.focus("Open settings")
     ui.key("Return")
+    # Wait for the newly mounted page before trusting its still-focused trigger;
+    # the old trigger can remain focused while the Return event is pending.
+    ui.wait("Search settings", role="AXTextField")
+    ui.expect_focus("Open settings")
     # Settings rows below the fold are clipped out of the accessibility tree
     # until revealed, so neither the scale label nor its control can be waited
     # for from here. Reach the control with bounded real Tab presses, checking
