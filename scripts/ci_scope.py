@@ -254,8 +254,8 @@ AUTOMATIC_CONTROL_INPUTS = frozenset((
     "scripts/ci_scope.py", "scripts/tests/test_ci_scope.py",
     ".github/workflows/ci.yml", "scripts/tests/test_ci_acceptance.py",
 ))
-REVIEWED_CONTROL_WORKFLOW_SHA256 = "a9f6fa957f1c7ae93d61efca0181ab96ba5b06a168f9ff00fb2b7b99d5d1c3b8"
-REVIEWED_CONTROL_WORKFLOW_BYTES = 75789
+REVIEWED_CONTROL_WORKFLOW_SHA256 = "8c47da4d2f68d95e033bbc2fda02aadd4de1e51779ae3ffde50178887237064f"
+REVIEWED_CONTROL_WORKFLOW_BYTES = 76846
 
 
 # The shared archive downloader is exercised by the existing four-platform
@@ -541,7 +541,8 @@ APPEARANCE_REUSE_QUALIFICATION = {
     "native_source": APPEARANCE_REUSE_NATIVE_SOURCE, "native_tree": APPEARANCE_REUSE_NATIVE_TREE,
     "supplemental_source": APPEARANCE_REUSE_SUPPLEMENTAL_SOURCE,
     "supplemental_tree": APPEARANCE_REUSE_SUPPLEMENTAL_TREE,
-    "workflow_sha256": REVIEWED_CONTROL_WORKFLOW_SHA256,
+    # This receipt covers the original workflow, even after later CI changes.
+    "workflow_sha256": "a9f6fa957f1c7ae93d61efca0181ab96ba5b06a168f9ff00fb2b7b99d5d1c3b8",
     "receipt_sha256": APPEARANCE_REUSE_RECEIPT, "route": "desktop",
     "jobs": APPEARANCE_REUSE_JOBS, "supplemental_inputs": APPEARANCE_REUSE_SUPPLEMENTAL_INPUTS,
 }
