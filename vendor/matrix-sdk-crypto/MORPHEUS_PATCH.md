@@ -71,3 +71,23 @@ Windows ACL/stable-handle/no-clobber proof, exact application authority hooks,
 retained worker integration and fresh hosted interoperability/security checks
 remain required. It does not enable update installation, distribution or beta
 acceptance. Source and lock changes invalidate affected build/cohort evidence.
+
+## Matrix SDK 0.20.1 backports
+
+The local package remains at the recorded 0.19.1 revision. The
+[upstream 0.20.1 changes](https://github.com/matrix-org/matrix-rust-sdk/compare/bc1c5da3fbd63c4e9eaa8679bb60c36a8ec58c3b...055c87000efdc164df188bed3395ac65df9819f9)
+are the source for the following adaptations. Original source records remain
+unchanged. Reconcile these patches when updating the SDK. Version-only
+advisory matches remain visible.
+
+- Preserve an active SAS exchange after the initial start negotiation
+  (e5726c9bed).
+- Require a matching private master for recovery trust (812abd9d4d).
+- Check identity consistency, QR display authority and scanner trust
+  (922e9ea6dc, 7ef5dfcd4c, 1927ee1acf). Use explicit key presence before
+  accepting an initial identity. Warnings omit verification state and IDs.
+- Require one public key for each signing role (11771510a1).
+
+No algorithms, wire formats or dependency features change. The library unit
+tests are separate from the workspace SDK integration cases. QR unit tests
+require the optional qrcode feature.

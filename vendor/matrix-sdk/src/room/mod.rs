@@ -1163,8 +1163,13 @@ impl Room {
                 // Persist the event and the fact that we requested it from the
                 // server in `RoomInfo`.
                 self.update_and_save_room_info(|mut room_info| {
-                    room_info.mark_encryption_state_synced();
-                    room_info.set_encryption_event(response);
+                    // A create response or sync may have established
+                    // encryption while the lookup was in flight. A stale
+                    // response must never clear that state.
+                    if !room_info.encryption_state().is_encrypted() {
+                        room_info.mark_encryption_state_synced();
+                        room_info.set_encryption_event(response);
+                    }
                     (room_info, RoomInfoNotableUpdateReasons::empty())
                 })
                 .await?;
@@ -2109,6 +2114,22 @@ impl Room {
             shared_room_history::share_room_history(self, user_id.to_owned()).await?;
         }
 
+        self.invite_user_by_id_without_sharing_history(user_id).await
+    }
+
+    /// Invite the specified user by `UserId` to this room, without sharing the
+    /// room history with them as per [MSC4268].
+    ///
+    /// This should be used for invites the SDK sends on its own, which the
+    /// user did not explicitly ask for, i.e. re-inviting a user to a DM room
+    /// to send them a verification request.
+    ///
+    /// [MSC4268]: https://github.com/matrix-org/matrix-spec-proposals/pull/4268
+    #[instrument(skip_all)]
+    pub(crate) async fn invite_user_by_id_without_sharing_history(
+        &self,
+        user_id: &UserId,
+    ) -> Result<()> {
         let recipient = InvitationRecipient::UserId(InviteUserId::new(user_id.to_owned()));
         let request = invite_user::v3::Request::new(self.room_id().to_owned(), recipient);
         self.client.send(request).await?;

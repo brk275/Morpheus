@@ -1149,7 +1149,8 @@ async fn read_settings(room: &Room, own: &OwnedUserId) -> Result<Loaded> {
         join.as_ref(),
         name.as_ref(),
         topic.as_ref(),
-        encryption.is_some(),
+        // Creation can establish encryption before the first state event.
+        encryption.is_some() || room.encryption_state().is_encrypted(),
     )?;
     let (replacement_room, replacement_reason) = replacement_metadata(room);
     loaded.snapshot.replacement_room = replacement_room;

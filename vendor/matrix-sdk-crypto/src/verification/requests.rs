@@ -52,7 +52,7 @@ use super::{
     },
 };
 use crate::{
-    CryptoStoreError, DeviceData, Sas,
+    CryptoStoreError, DeviceData, Sas, SasState,
     olm::StaticAccountData,
     types::requests::{OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest},
 };
@@ -1232,12 +1232,22 @@ async fn generate_qr_code<T: Clone>(
     let verification = if let Some(identity) = &identities.identity_being_verified {
         match &identity {
             UserIdentityData::Own(i) => {
-                if let Some(master_key) = i.master_key().get_first_key() {
-                    if identities.can_sign_devices().await {
+                if let Some(own_public_master) = i.master_key().get_first_key() {
+                    // We should only generate a Mode 0x01 ("self verification")
+                    // QR code if we have the private part of our master key.
+                    //
+                    // VerificationStore::get_identities has already checked
+                    // that the public key in identity_being_verified matches
+                    // the private key in private_identity (if present), so we
+                    // just need to check that the private key actually exists.
+
+                    let has_private_master = identities.private_identity.has_master_key().await;
+
+                    if has_private_master && identities.can_sign_devices().await {
                         if let Some(device_key) = identities.other_device().ed25519_key() {
                             Some(QrVerification::new_self(
                                 request_state.flow_id.as_ref().to_owned(),
-                                master_key.to_owned(),
+                                own_public_master,
                                 device_key.to_owned(),
                                 identities,
                                 we_started,
@@ -1256,7 +1266,7 @@ async fn generate_qr_code<T: Clone>(
                         Some(QrVerification::new_self_no_master(
                             request_state.store.clone(),
                             request_state.flow_id.as_ref().to_owned(),
-                            master_key.to_owned(),
+                            own_public_master,
                             identities,
                             we_started,
                             Some(request_handle),
@@ -1377,14 +1387,25 @@ async fn receive_start<T: Clone>(
                         .verification_cache
                         .get(sender, request_state.flow_id.as_str());
                     match old_verification {
-                        Some(Verification::SasV1(_old)) => {
+                        Some(Verification::SasV1(old)) => {
                             // If there is already a SAS verification, i.e. we
                             // already started one before the other side tried
                             // to do the same; ignore it if we did and we're the
                             // lexicographically smaller user ID (or device ID
                             // if equal).
+                            //
+                            // This only applies if both sides sent a start
+                            // event and neither of them has been accepted yet.
+                            // A start event for a SAS verification that has
+                            // already progressed further is unexpected and must
+                            // not replace it.
                             use std::cmp::Ordering;
-                            if !matches!(
+                            if !matches!(old.state(), SasState::Created { .. }) {
+                                warn!(
+                                    "Ignoring a verification start event for an already started SAS verification"
+                                );
+                                Ok(None)
+                            } else if !matches!(
                                 (
                                     sender.cmp(own_user_id),
                                     other_device_data.device_id().cmp(own_device_id)
@@ -1862,6 +1883,123 @@ mod tests {
         assert!(!alice_sas.is_cancelled());
         assert!(alice_sas.started_from_request());
         assert!(bob_sas.started_from_request());
+    }
+
+    #[async_test]
+    async fn test_sas_start_collision_only_replaces_a_created_flow() {
+        use crate::SasState;
+
+        let (alice, alice_store, _, bob_store) = setup_stores().await;
+        let bob = build_test_request(&bob_store, alice_id(), None);
+        let incoming = build_incoming_verification_request(&alice_store, &bob).await;
+        do_accept_request(&incoming, DeviceData::from_account(&alice), &bob, None);
+
+        // Both sides start. Alice sorts first, so her start wins the collision.
+        let (local, _) = bob.start_sas().await.unwrap().unwrap();
+        assert_matches!(local.state(), SasState::Created { .. });
+        let (_, start) = incoming.start_sas().await.unwrap().unwrap();
+        let start = OutgoingContent::try_from(start).unwrap();
+        let start = StartContent::try_from(&start).unwrap();
+        bob.receive_start(alice_id(), &start).await.unwrap();
+        let cached = || bob.verification_cache.get_sas(alice_id(), bob.flow_id().as_str()).unwrap();
+        let sas = cached();
+        assert_matches!(sas.state(), SasState::Started { .. });
+        sas.accept().unwrap();
+        assert_matches!(sas.state(), SasState::Accepted { .. });
+
+        // The same sender still sorts first. Once accepted, a duplicate start
+        // must leave both the request and its cache on the accepted exchange.
+        bob.receive_start(alice_id(), &start).await.unwrap();
+        assert_let!(
+            VerificationRequestState::Transitioned {
+                verification: Verification::SasV1(current), ..
+            } = bob.state()
+        );
+        assert_matches!(current.state(), SasState::Accepted { .. });
+        assert_matches!(cached().state(), SasState::Accepted { .. });
+        assert_matches!(sas.state(), SasState::Accepted { .. });
+    }
+
+    #[cfg(feature = "qrcode")]
+    async fn self_qr_requests(
+        has_master_key: bool,
+    ) -> (VerificationRequest, VerificationRequest, VerificationStore) {
+        use tokio::sync::Mutex;
+
+        use crate::{
+            Account,
+            olm::PrivateCrossSigningIdentity,
+            store::{CryptoStoreWrapper, MemoryStore, types::Changes},
+        };
+
+        let (display, display_store, _, _) = setup_stores().await;
+        let scanner = Account::with_device_id(alice_id(), ruma::device_id!("SCANNER"));
+        let scanner_store = VerificationStore {
+            account: scanner.static_data.clone(),
+            inner: CryptoStoreWrapper::new(alice_id(), scanner.device_id(), MemoryStore::new())
+                .into(),
+            private_identity: Mutex::new(PrivateCrossSigningIdentity::empty(alice_id())).into(),
+        };
+
+        // Both devices know the same public identity. The scanner has never
+        // verified it and holds no private keys.
+        let identity = display_store.get_user_identity(alice_id()).await.unwrap().unwrap();
+        assert!(!identity.own().unwrap().is_verified());
+        let mut changes = Changes::default();
+        changes.identities.new.push(identity);
+        changes.devices.new.push(DeviceData::from_account(&display));
+        scanner_store.save_changes(changes).await.unwrap();
+
+        if !has_master_key {
+            // Retain the self-signing key. Its presence alone must not select
+            // the QR mode that vouches for the master key.
+            let private = display_store.private_identity.lock().await;
+            assert!(private.master_key.lock().await.take().is_some());
+            assert!(private.can_sign_devices().await);
+        }
+
+        let show = build_test_request(&display_store, alice_id(), Some(all_methods()));
+        let scan = build_incoming_verification_request(&scanner_store, &show).await;
+        do_accept_request(&scan, DeviceData::from_account(&scanner), &show, Some(all_methods()));
+        (show, scan, scanner_store)
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[async_test]
+    async fn test_self_qr_with_master_can_be_scanned_by_an_unverified_device() {
+        let (show, scan, _) = self_qr_requests(true).await;
+        let qr = show.generate_qr_code().await.unwrap().unwrap();
+        let data = QrVerificationData::from_bytes(qr.to_bytes().unwrap()).unwrap();
+        assert!(matches!(data, QrVerificationData::SelfVerification(_)));
+        assert!(scan.scan_qr_code(data).await.unwrap().unwrap().reciprocated());
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[async_test]
+    async fn test_self_qr_without_master_requires_a_verified_scanner() {
+        use crate::{ScanError, store::types::Changes};
+
+        let (show, scan, scanner_store) = self_qr_requests(false).await;
+        let qr = show.generate_qr_code().await.unwrap().unwrap();
+        let bytes = qr.to_bytes().unwrap();
+        let data = QrVerificationData::from_bytes(bytes.clone()).unwrap();
+        assert!(matches!(data, QrVerificationData::SelfVerificationNoMasterKey(_)));
+        assert!(matches!(
+            scan.scan_qr_code(data).await,
+            Err(ScanError::MissingCrossSigningIdentity(user)) if user.as_str() == alice_id().as_str()
+        ));
+        assert!(scan.is_ready());
+        assert!(scan.verification_cache.get_qr(alice_id(), scan.flow_id().as_str()).is_none());
+
+        // Change only the scanner's trust decision, then scan the exact same
+        // code. A verified scanner can reciprocate without private keys.
+        let identity = scanner_store.get_user_identity(alice_id()).await.unwrap().unwrap();
+        identity.own().unwrap().mark_as_verified();
+        let mut changes = Changes::default();
+        changes.identities.changed.push(identity);
+        scanner_store.save_changes(changes).await.unwrap();
+        let data = QrVerificationData::from_bytes(bytes).unwrap();
+        assert!(scan.scan_qr_code(data).await.unwrap().unwrap().reciprocated());
     }
 
     #[async_test]

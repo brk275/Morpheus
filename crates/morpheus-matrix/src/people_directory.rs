@@ -481,14 +481,18 @@ impl AccountManager {
             // Final synchronous application/security and selection check at
             // SDK handoff, after client lookup and request preparation.
             ensure_scope(selection, cancellation)?;
+            // Persist the requested encryption before listing or opening
+            // the DM. Keep the guarded m.direct write separate below.
             client
-                .send(request)
-                .with_request_config(single_wire_attempt(
-                    CREATE_TIMEOUT,
-                    MAX_CREATE_RESPONSE_BYTES,
-                ))
+                .send_create_room(
+                    request,
+                    single_wire_attempt(CREATE_TIMEOUT, MAX_CREATE_RESPONSE_BYTES),
+                )
                 .await
-                .map_err(|error| request_failure(&error))
+                .map_err(|error| match error {
+                    matrix_sdk::Error::Http(http) => request_failure(&http),
+                    _ => PeopleError::CreateUnknown,
+                })
         })
         .await;
         let room_id = match created {

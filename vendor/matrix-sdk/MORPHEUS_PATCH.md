@@ -591,3 +591,21 @@ leave this seam. Admitted import is awaited through presentation cancellation;
 errors do not prove unchanged store state or completed remote backup. Complete
 export overflow is an error. See `../matrix-sdk-crypto/MORPHEUS_PATCH.md` for
 bounds, provenance, original fixtures and the still-open application/IO gates.
+
+## Matrix SDK 0.20.1 backports
+
+The local package remains at the recorded 0.19.1 revision. The
+[upstream 0.20.1 changes](https://github.com/matrix-org/matrix-rust-sdk/compare/bc1c5da3fbd63c4e9eaa8679bb60c36a8ec58c3b...055c87000efdc164df188bed3395ac65df9819f9)
+are the source for the following adaptations. Original source records remain
+unchanged. Reconcile these patches when updating the SDK. Version-only
+advisory matches remain visible.
+
+- Preserve encryption for newly created rooms (fe35ad5c8d). Both normal
+  creation and the bounded Morpheus calls share the same state update. Keep
+  the caller's request limits, account checks and separate direct-room writes.
+  Ignore a stale encryption lookup once encryption is established.
+- Omit history sharing on verification reinvites (a9279366ad). Explicit
+  user-initiated invitations keep their configured policy.
+
+The SDK integration target includes room creation, invite, identity and
+recovery cases using synthetic users. No additional package is required.

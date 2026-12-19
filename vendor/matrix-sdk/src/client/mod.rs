@@ -33,9 +33,9 @@ use matrix_sdk_base::crypto::{
     DecryptionSettings, store::LockableCryptoStore, store::types::RoomPendingKeyBundleDetails,
 };
 use matrix_sdk_base::{
-    BaseClient, DmRoomDefinition, RoomInfoNotableUpdate, RoomState, RoomStateFilter,
-    SendOutsideWasm, SessionMeta, StateStoreDataKey, StateStoreDataValue, StoreError,
-    SyncOutsideWasm, ThreadingSupport,
+    BaseClient, DmRoomDefinition, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomState,
+    RoomStateFilter, SendOutsideWasm, SessionMeta, StateStoreDataKey, StateStoreDataValue,
+    StoreError, SyncOutsideWasm, ThreadingSupport,
     deserialized_responses::EncryptionInfo,
     event_cache::store::EventCacheStoreLock,
     media::store::MediaStoreLock,
@@ -78,14 +78,14 @@ use ruma::{
     assign,
     events::{
         AnyToDeviceEvent, ToDeviceEventType, beacon_info::OriginalSyncBeaconInfoEvent,
-        direct::DirectUserIdentifier,
+        direct::DirectUserIdentifier, room::encryption::PossiblyRedactedRoomEncryptionEventContent,
     },
     presence::PresenceState,
     push::Ruleset,
     serde::Raw,
     time::Instant,
 };
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _};
 use tokio::sync::{Mutex, OnceCell, RwLock, RwLockReadGuard, broadcast, mpsc::unbounded_channel};
 use tracing::{Instrument, Span, debug, error, info, instrument, trace, warn};
 use url::Url;
@@ -2027,7 +2027,7 @@ impl Client {
     pub async fn create_room(&self, request: create_room::v3::Request) -> Result<Room> {
         let invite = request.invite.clone();
         let is_direct_room = request.is_direct;
-        let response = self.send(request).await?;
+        let response = self.send_create_room(request, self.request_config()).await?;
 
         let base_room = self.base_client().get_or_create_room(&response.room_id, RoomState::Joined);
 
@@ -2043,6 +2043,62 @@ impl Client {
         }
 
         Ok(joined_room)
+    }
+
+    /// Send a room creation request with a caller-supplied configuration,
+    /// saving any requested encryption before returning the room ID.
+    ///
+    /// This leaves `m.direct` updates to the caller. Morpheus performs those
+    /// writes separately and requires its own admission and replay limits.
+    /// As with [`Self::create_room`], a local store failure can occur after
+    /// the server created the room. Do not automatically retry.
+    pub async fn send_create_room(
+        &self,
+        request: create_room::v3::Request,
+        config: RequestConfig,
+    ) -> Result<create_room::v3::Response> {
+        // Remember the `m.room.encryption` content from the initial state, if
+        // the room should be encrypted.
+        let encryption_content = request
+            .initial_state
+            .iter()
+            .find(|&e| {
+                e.get_field::<&str>("type").ok().flatten() == Some("m.room.encryption")
+                    && e.get_field::<&str>("state_key")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default()
+                        .is_empty()
+            })
+            .map(|event| {
+                event
+                    .get_field::<PossiblyRedactedRoomEncryptionEventContent>("content")?
+                    .ok_or_else(|| serde_json::Error::missing_field("content"))
+            })
+            .transpose()?;
+
+        let response = self.send(request).with_request_config(config).await?;
+
+        if let Some(encryption_content) = encryption_content {
+            // Serialize with sync. Publish the pin before the first store
+            // write so a cancellation or failed write cannot leave a newly
+            // inserted room in memory without its requested encryption.
+            let base = self.base_client();
+            let guard = base.state_store_lock().lock().await;
+            let room = base.get_or_create_room(&response.room_id, RoomState::Joined);
+            room.update_room_info_with_store_guard(&guard, |mut info| {
+                info.set_encryption_event(Some(encryption_content));
+                info.mark_encryption_state_synced();
+                (info, RoomInfoNotableUpdateReasons::empty())
+            })
+            .map_err(StoreError::from)?;
+            room.update_and_save_room_info_with_store_guard(&guard, |info| {
+                (info, RoomInfoNotableUpdateReasons::empty())
+            })
+            .await?;
+        }
+
+        Ok(response)
     }
 
     /// Create a DM room.

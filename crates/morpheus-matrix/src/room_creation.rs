@@ -749,16 +749,17 @@ impl AccountManager {
         }
         // Admitted: from here a cancellation may follow a send, so it reads
         // as an unknown outcome, never as nothing sent.
-        let sending = async {
-            client
-                .send(request)
-                .with_request_config(mutation_config(CREATE_TIMEOUT))
-                .await
-        };
+        // Pin the requested encryption before reporting success. The SDK
+        // leaves account data untouched and uses our exact mutation limits.
+        let sending = client.send_create_room(request, mutation_config(CREATE_TIMEOUT));
         let response = race_revocation(selection, sending)
             .await
             .ok_or(CreationError::OutcomeUnknown)?
-            .map_err(|error| create_failure(&error))?;
+            .map_err(|error| match error {
+                matrix_sdk::Error::Http(http) => create_failure(&http),
+                // A store failure can follow a successful request.
+                _ => CreationError::OutcomeUnknown,
+            })?;
         Ok(CreatedRoom {
             room_id: response.room_id.to_string(),
             kind: plan.kind,

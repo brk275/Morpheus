@@ -817,6 +817,19 @@ jobs:
             cargo test --locked -p matrix-sdk --test integration --features testing,e2e-encryption -- --list > "$RUNNER_TEMP/morpheus-peer-sas-sdk-tests.txt"
             grep -Fqx -- "$peer_case: test" "$RUNNER_TEMP/morpheus-peer-sas-sdk-tests.txt"
             cargo test --locked -p matrix-sdk --test integration --features testing,e2e-encryption "$peer_case" -- --exact
+            # The path-patched crypto dependency is outside the workspace.
+            # Exercise it via the existing SDK integration target and lockfile.
+            for case_name in \
+              encryption::identity::test_cross_signing_roles_require_one_key \
+              encryption::identity::test_recovery_needs_the_matching_private_master \
+              encryption::room_creation::test_message_in_newly_created_encrypted_room_is_encrypted \
+              encryption::room_creation::test_message_in_newly_created_encrypted_room_is_encrypted_after_incomplete_sync \
+              encryption::room_creation::test_verification_request_does_not_share_history
+            do
+              grep -Fqx -- "$case_name: test" "$RUNNER_TEMP/morpheus-peer-sas-sdk-tests.txt"
+              cargo test --locked -p matrix-sdk --test integration --features testing,e2e-encryption "$case_name" -- --exact | tee "$RUNNER_TEMP/morpheus-identity-case.txt"
+              grep -Fqx -- "test $case_name ... ok" "$RUNNER_TEMP/morpheus-identity-case.txt"
+            done
             # Exercise the public encrypted-key byte/store boundary. Require
             # every exact case before running; an empty Cargo filter is not a pass.
             cargo test --locked -p matrix-sdk --features testing,e2e-encryption --lib -- --list > "$RUNNER_TEMP/morpheus-room-key-sdk-tests.txt"
