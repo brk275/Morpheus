@@ -59,6 +59,17 @@ def require_readiness():
         raise PackageFailure("not_ready")
 
 
+def require_capture_socket_budget(root):
+    # Sway 1.9 constructs this pathname before honoring SWAYSOCK and aborts
+    # when it does not fit Linux sockaddr_un.sun_path (108 including NUL).
+    # Reserve the widest positive signed pid_t, independent of the long build's
+    # later PID allocation. Keep both fresh sessions inside the same owned root.
+    for case in ("ordinary", "bindings"):
+        ipc = root / case / "session/runtime" / f"sway-ipc.{os.getuid()}.2147483647.sock"
+        if len(os.fsencode(ipc)) >= 108:
+            raise PackageFailure("configuration")
+
+
 def public_hosted_environment(environment):
     expected = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
                 "RUNNER_OS": "Linux", "GITHUB_REPOSITORY": "brk275/Morpheus",
@@ -129,7 +140,7 @@ def download_inputs(runner, root, environment):
     for key, (name, digest, maximum) in client.R.ARCHIVES.items():
         archives[key] = download(runner, url=client.R.BASE_URL + name, maximum=maximum,
                                  expected_sha256=digest, root=root, environment=environment, stage="download-pipewire-" + key)
-    patch = download(runner, url="https://github.com/PipeWire/pipewire/commit/" + client.R.COMMIT + ".patch",
+    patch = download(runner, url="https://api.github.com/repos/PipeWire/pipewire/commits/" + client.R.COMMIT,
                      maximum=32768, expected_sha256=client.R.UPSTREAM_PATCH_SHA256,
                      root=root, environment=environment, stage="download-pipewire-patch")
     return payloads, archives, patch
@@ -149,6 +160,48 @@ def exact_artifact(directory):
             or info.st_nlink != 1 or not 64 < info.st_size <= MAX_APPIMAGE):
         raise PackageFailure("output")
     return artifact
+
+
+def stage_package_payload(root, config, binary_bytes, inventory):
+    """Copy only shipping inputs. Cargo Packager preserves source file modes."""
+    payload = client.private_directory(root) / "payload"
+    payload.mkdir(mode=0o700)
+    if (config.get("binaries") != [{"path": "morpheus-app", "main": True}]
+            or config.get("icons") != ["assets/icon.png", "assets/icon.icns", "assets/icon.ico"]
+            or config.get("resources") != ["themes/aurora.toml", "LICENSE", "licenses/Symphonia-MPL-2.0.txt",
+                                           "licenses/Symphonia-NOTICE.txt"]):
+        raise PackageFailure("configuration")
+    if hashlib.sha256(binary_bytes).hexdigest() != inventory["components"]["morpheus-app"]["sha256"]:
+        raise PackageFailure("identity")
+    client.write_new(payload / "morpheus-app", binary_bytes, 0o755)
+    config["binaries-dir"] = str(payload)
+
+    # The Linux backend uses the PNG and places each resource at its basename.
+    for key, names in (("icons", ["assets/icon.png"]), ("resources", config["resources"])):
+        copies = []
+        for name in names:
+            target = payload / Path(name).name
+            client.write_new(target, client.read_regular(ROOT / name, 8 * 1024 * 1024), 0o644)
+            copies.append(str(target))
+        config[key] = copies
+
+    files = {}
+    for index, (source, destination) in enumerate(config["appimage"]["files"].items()):
+        is_client = destination == client.DESTINATION
+        expected = (inventory["components"][client.SONAME]["sha256"] if is_client
+                    else inventory["notices"].get(destination))
+        data = client.read_regular(Path(source), 64 * 1024 * 1024)
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise PackageFailure("identity")
+        target = payload / f"component-{index}"
+        client.write_new(target, data, 0o755 if is_client else 0o644)
+        files[str(target)] = destination
+    # Serialize the internal exclusion list with Cargo Packager 0.11.8's
+    # AppImage schema. An unknown field would abort the entire package.
+    section = config["appimage"]
+    if set(section) != {"files", "excluded-libs"} or section["excluded-libs"] != ["libpipewire-0.3.so*"]:
+        raise PackageFailure("configuration")
+    config["appimage"] = {"files": files, "excludedLibs": section["excluded-libs"]}
 
 
 def build_unsigned(runner, root, *, tools, environment, notices, target=None, update=None):
@@ -207,9 +260,8 @@ def build_unsigned(runner, root, *, tools, environment, notices, target=None, up
     config["out-dir"] = str(output)
     notice_record = notices.prepare(runner, root, binary, stage, source_metadata, config, package_environment,
                                     runtime_metadata=runtime_metadata)
-    runner.run("package", [tools["cargo"], "packager", "--release", "--formats", FORMAT,
-               "--config", json.dumps(config)], cwd=ROOT, env=package_environment, timeout=900,
-               output_limit=8 * 1024 * 1024)
+    stage_package_payload(root, config, binary_bytes, notice_record)
+    runner.package_appimage(tools["cargo"], config, env=package_environment)
     tool_receipts = client.verify_tools_after(root, payloads, runtime)
     artifact = exact_artifact(output)
     embedded_runtime = runtime_builder.verify_embedded(artifact, runtime)
@@ -857,9 +909,10 @@ def main(argv=None):
     scanner = owned_tool(args.gitleaks)
     output = qa_output_path(args.qa_output) if args.qa_output else None
     data = None
-    with tempfile.TemporaryDirectory(prefix="morpheus-appimage-capture-", dir=os.environ.get("RUNNER_TEMP")) as directory:
+    with tempfile.TemporaryDirectory(prefix="m-ai-", dir=os.environ.get("RUNNER_TEMP")) as directory:
         root = Path(directory).resolve()
         root.chmod(0o700)
+        require_capture_socket_budget(root)
         containment.containment_check(root / "containment-probe")
         receipt = contained(root, scanner, tools, environment)
         if output is not None:

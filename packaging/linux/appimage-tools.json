@@ -5,22 +5,22 @@
     {
       "cache_name": "linuxdeploy-x86_64.AppImage",
       "url": "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage",
-      "asset_id": 699514588,
+      "asset_id": 817816807,
       "release_id": 430855031,
       "release_target": "07333c6e942c7d71782b66be924c5d867f9dfdfc",
-      "sha256": "df908b19f1ed1cdafa79508d415aa12d6c56ce4d56d4149aa8c09286718706e5",
-      "size": 19855864,
-      "updated_at": "2026-11-01T21:01:48Z"
+      "sha256": "36afdc02a991409fc418c110ecc23b1d0e89b792b437551d64a165c585efb0a1",
+      "size": 19851768,
+      "updated_at": "2026-12-01T14:38:56Z"
     },
     {
       "cache_name": "linuxdeploy-plugin-appimage.AppImage",
       "url": "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage",
-      "asset_id": 602435573,
+      "asset_id": 817812036,
       "release_id": 335652184,
       "release_target": "536b068787179ea901964bd7dabc7bf61e4941c3",
-      "sha256": "49d6a17160675a6bd1781699aae6bdf7692d98552e02a3671d2183d10547842e",
-      "size": 16488952,
-      "updated_at": "2026-10-01T04:30:37Z"
+      "sha256": "31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098",
+      "size": 16529912,
+      "updated_at": "2026-12-01T14:37:38Z"
     }
   ]
 }
