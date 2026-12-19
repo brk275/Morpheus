@@ -417,7 +417,11 @@ fn late_browser_failure(
     let device = browser.device_id.as_deref().filter(|id| !id.is_empty())?;
     let live = alice.sticky_events().live();
     // Keep the same event count and size bounds as outgoing_preflight.
-    if live.len() > 512 || live.iter().any(|entry| entry.raw().json().get().len() > 64 * 1024) {
+    if live.len() > 512
+        || live
+            .iter()
+            .any(|entry| entry.raw().json().get().len() > 64 * 1024)
+    {
         return None;
     }
     let mut matching = live.into_iter().filter(|entry| {
