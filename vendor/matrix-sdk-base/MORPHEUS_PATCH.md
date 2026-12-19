@@ -18,6 +18,11 @@ and does not expose `EncryptionInfo` in its final item.
 
 ## Source changes
 
+- The local changes to the keyed sticky map preserve expiry notifications
+  when a winning tombstone or capacity eviction overtakes the expiry task.
+  The same batch reports a replacement or live re-addition in preference to
+  an expiry. Ordering, lifetime, entry cap and tombstone retention are unchanged.
+
 - `sticky/extract.rs`: classify keyless plaintext separately; preserve valid
   keyless plaintext/decrypted receipts with their actual `TimelineEventKind`.
   Malformed keyed content cannot become a keyless receipt.
@@ -29,9 +34,24 @@ and does not expose `EncryptionInfo` in its final item.
 - `sticky/decrypt.rs`: deliver successful keyless decryption through the same
   SDK decryptor/settings and late-room-key stream. Serialize retries and retry
   once after initial parking, so a key received just before parking is not lost.
-  A late retry/re-park cannot acquire a new room generation.
+  Retries borrow a snapshot of the bounded queue. An unresolved event keeps
+  its position on cancellation. Only an entry still present by allocation
+  identity can commit a keyed result. Queue removal and keyed map updates
+  share the room state lock. A completed keyless decryption retires its own
+  pending allocation under the same lock as receipt ingestion, before another
+  await. This preserves generation and redaction checks and keeps a cancelled
+  retry from leaving an already delivered receipt charged to the pending cap.
+  Tests cover cancellation, exact capacity, leave, replay and eviction.
 - `response_processors/room/msc4186/extensions.rs`: collect both timeline and
-  extension receipts after the joined room state has been saved.
+  extension receipts after the joined room state has been saved. Queue only
+  one copy of byte-identical pending ciphertext envelopes per room per response.
+  Retire that copy before the capacity check if the same envelope decrypts
+  during collection. Keep distinct envelopes and later syncs independent.
+- `room/room_info.rs`: clear existing sticky state when a guarded update
+  publishes a non-joined room, including classic sync and direct leave.
+  This drops pending ciphertext and keyed memberships before the notable
+  room update. Already due entries report expiry even if clearing the room
+  runs first. Existing keyless revocation and sliding cleanup stay in place.
 - `response_processors/changes.rs`: remove receipts using SDK-normalized
   redaction targets after the corresponding store write; revoke their lifetime
   on room leave. This also handles redactions delivered through classic sync.
@@ -107,7 +127,8 @@ cargo test --locked -p matrix-sdk-base --no-default-features --features e2e-encr
 
 The command includes real extension-only decryption, late key delivery,
 redaction/replay, old-generation retries, unchanged Unverified metadata and
-Arc retention, extraction negatives, byte/count bounds and broadcast lag,
+Arc retention, keyed late decryption, classic and direct leave after sliding sync,
+extraction negatives, byte/count bounds and broadcast lag,
 alongside upstream keyed-map tests. Live application receipt and redaction
 tests are separate from these unit regressions. No local native build or test
 execution was used to claim acceptance.

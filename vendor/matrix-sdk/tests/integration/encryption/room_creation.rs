@@ -194,11 +194,10 @@ async fn test_verification_request_does_not_share_history() {
     server
         .mock_sync()
         .ok_and_run(&alice, |builder| {
-            let direct: Raw<AnyGlobalAccountDataEvent> = Raw::new(&serde_json::json!({
+            let direct = serde_json::json!({
                 "type": "m.direct", "content": { (bob_id.as_str()): [room_id] }
-            }))
-            .unwrap()
-            .cast();
+            });
+            let direct: Raw<AnyGlobalAccountDataEvent> = serde_json::from_value(direct).unwrap();
             builder.add_global_account_data(direct);
             builder.add_joined_room(
                 JoinedRoomBuilder::new(room_id)

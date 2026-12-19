@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
+// Modified by Morpheus. See MORPHEUS_PATCH.md in the matrix-sdk-base crate.
 //! Decryption of encrypted sticky events.
 //!
 //! The key of an encrypted sticky event (its type and `content.sticky_key`)
@@ -34,9 +34,7 @@ use ruma::{OwnedRoomId, RoomId};
 use tokio::sync::RwLock;
 use tracing::{debug, trace, warn};
 
-use super::{
-    Candidate, KeylessStickyEvent, PendingEvent, StickyEvents, now_ms, resolve, resolve_keyless,
-};
+use super::{Candidate, KeylessStickyEvent, PendingEvent, StickyEvents, resolve, resolve_keyless};
 use crate::{response_processors::e2ee, store::BaseStateStore};
 
 /// The outcome of trying to decrypt an encrypted sticky event.
@@ -85,12 +83,10 @@ pub(crate) async fn retry_pending(
     e2ee: &e2ee::E2EE<'_>,
     session_ids: Option<&BTreeSet<String>>,
 ) {
-    // A key arriving while another retry temporarily owns the pending list
-    // must wait until that retry has re-parked unresolved events. Likewise,
-    // the initial collector retries once after parking, closing the race in
-    // which the key notification was consumed just before the first park.
+    // Serialize key notifications with the initial post-park retry. Unresolved
+    // entries retain their original position and lifetime across attempts.
     let _retry_guard = sticky.lock_pending_retries().await;
-    let pending = sticky.take_pending(session_ids);
+    let pending = sticky.pending_snapshot(session_ids);
 
     if pending.is_empty() {
         return;
@@ -98,23 +94,20 @@ pub(crate) async fn retry_pending(
 
     trace!(room_id = %sticky.room_id(), count = pending.len(), "Retrying to decrypt sticky events");
 
-    let mut resolved = Vec::new();
-    let mut still_pending = Vec::new();
-
+    let mut done = Vec::new();
     for event in pending {
-        let generation = event.keyless_generation;
-        match decrypt(e2ee, sticky.room_id(), event).await {
-            Decryption::Resolved(candidate) => resolved.push(candidate),
+        let result = match decrypt(e2ee, sticky.room_id(), (*event).clone()).await {
+            Decryption::Resolved(candidate) => Some(candidate),
             Decryption::Keyless(receipt) => {
-                sticky.ingest_keyless(now_ms(), generation, vec![receipt])
+                sticky.finish_keyless(&event, receipt);
+                continue;
             }
-            Decryption::Pending(event) => still_pending.push(event),
-            Decryption::Dropped => {}
-        }
+            Decryption::Pending(_) => continue,
+            Decryption::Dropped => None,
+        };
+        done.push((event, result));
     }
-
-    sticky.ingest(now_ms(), resolved);
-    sticky.park(still_pending);
+    sticky.finish_pending(done);
 }
 
 /// Spawn the task that retries pending sticky events as room keys arrive on

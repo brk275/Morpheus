@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
+// Modified by Morpheus. See MORPHEUS_PATCH.md in the matrix-sdk-base crate.
 //! Sticky events ([MSC4354]), received over sliding sync through the
 //! [MSC4480] extension.
 //!
@@ -155,7 +155,7 @@ impl StickyEventsUpdate {
 ///
 /// Without encryption support nothing ever reads the event back: it is kept
 /// until it expires, like any other, for the sake of a single code path.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct PendingEvent {
     /// Receipt lifetime when the encrypted event was first collected. A retry
     /// may still finish after leave/rejoin; it must not revive that receipt.
@@ -212,7 +212,7 @@ struct State {
     /// The map of live (and tombstoned) sticky events.
     map: EphemeralMap,
     /// Encrypted sticky events awaiting their room key, oldest first.
-    pending: Vec<PendingEvent>,
+    pending: Vec<Arc<PendingEvent>>,
     keyless: keyless::KeylessState,
 }
 
@@ -362,7 +362,7 @@ impl StickyEvents {
                     continue;
                 }
 
-                state.pending.push(event);
+                state.pending.push(Arc::new(event));
             }
 
             if state.pending.len() > MAX_PENDING {
@@ -384,25 +384,73 @@ impl StickyEvents {
         self.inner.changed.notify_one();
     }
 
-    /// Take the pending encrypted sticky events that were encrypted with one of
-    /// `session_ids`, or all of them if `None`.
+    /// A cancelled retry must leave the queue intact. Keep the original entries
+    /// visible to room clearing, capacity eviction and expiry across each await.
     #[cfg(feature = "e2e-encryption")]
-    pub(crate) fn take_pending(&self, session_ids: Option<&BTreeSet<String>>) -> Vec<PendingEvent> {
-        let mut state = self.inner.state.lock().unwrap();
-        match session_ids {
-            None => std::mem::take(&mut state.pending),
-            Some(session_ids) => {
-                let (taken, kept) =
-                    std::mem::take(&mut state.pending).into_iter().partition(|event| {
-                        event.session_id().is_some_and(|id| session_ids.contains(id))
-                    });
-                state.pending = kept;
-                taken
-            }
+    fn pending_snapshot(&self, session_ids: Option<&BTreeSet<String>>) -> Vec<Arc<PendingEvent>> {
+        let state = self.inner.state.lock().unwrap();
+        state
+            .pending
+            .iter()
+            .filter(|event| {
+                session_ids.is_none_or(|ids| event.session_id().is_some_and(|id| ids.contains(id)))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// A keyless receipt is immediately observable. Retire its own pending
+    /// slot at the same time, before another decryption can suspend the retry.
+    #[cfg(feature = "e2e-encryption")]
+    fn finish_keyless(&self, event: &Arc<PendingEvent>, receipt: KeylessStickyEvent) {
+        let update = {
+            let mut state = self.inner.state.lock().unwrap();
+            let Some(index) = state.pending.iter().position(|item| Arc::ptr_eq(item, event)) else {
+                return;
+            };
+            state.pending.remove(index);
+            state
+                .keyless
+                .ingest(now_ms(), event.keyless_generation, vec![receipt])
+                .then(|| state.keyless.update())
+        };
+        self.inner.changed.notify_one();
+        if let Some(update) = update {
+            let _ = self.inner.keyless_updates.send(update);
         }
     }
 
-    /// Whether any encrypted sticky event awaits its room key.
+    /// Commit keyed decryptions and terminal drops in queue order. Only
+    /// the same allocation can match, even if the room rejoined and parked
+    /// an identical event. Keep all Arcs alive until the comparison is done.
+    #[cfg(feature = "e2e-encryption")]
+    fn finish_pending(&self, mut done: Vec<(Arc<PendingEvent>, Option<Candidate>)>) {
+        if done.is_empty() {
+            return;
+        }
+        let mut outcomes: std::collections::HashMap<_, _> = done
+            .iter_mut()
+            .map(|(event, result)| (Arc::as_ptr(event), result.take()))
+            .collect();
+        let mut state = self.inner.state.lock().unwrap();
+        let now = now_ms();
+        let mut resolved = Vec::new();
+        state.pending.retain(|event| {
+            let Some(result) = outcomes.remove(&Arc::as_ptr(event)) else {
+                return true;
+            };
+            if let Some(candidate) = result {
+                resolved.push(candidate);
+            }
+            false
+        });
+        // Apply under the same lock as pending removal and room clearing.
+        let update = state.map.apply(now, resolved);
+        drop(state);
+        self.inner.changed.notify_one();
+        self.publish(update);
+    }
+
     #[cfg(all(feature = "e2e-encryption", test))]
     pub(crate) fn has_pending(&self) -> bool {
         !self.inner.state.lock().unwrap().pending.is_empty()
@@ -417,10 +465,7 @@ impl StickyEvents {
             state.map.clear(now_ms())
         };
 
-        self.publish(StickyEventsUpdate {
-            removed: removed.into_iter().map(|key| (key, RemovalReason::RoomLeft)).collect(),
-            ..Default::default()
-        });
+        self.publish(StickyEventsUpdate { removed, ..Default::default() });
     }
 
     fn publish(&self, update: StickyEventsUpdate) {
@@ -606,7 +651,7 @@ mod tests {
 
     #[cfg(feature = "e2e-encryption")]
     #[async_test]
-    async fn test_pending_events_are_taken_by_session_id() {
+    async fn test_pending_events_are_selected_by_session_id() {
         use std::collections::BTreeSet;
 
         let sticky = StickyEvents::new(room_id!("!room:localhost").to_owned());
@@ -619,14 +664,72 @@ mod tests {
             pending(None, now + 60_000),
         ]);
 
-        let taken = sticky.take_pending(Some(&BTreeSet::from(["session2".to_owned()])));
+        let taken = sticky.pending_snapshot(Some(&BTreeSet::from(["session2".to_owned()])));
         assert_eq!(taken.len(), 1);
         assert_let!(Payload::Encrypted { session_id } = &taken[0].meta.payload);
         assert_eq!(session_id.as_deref(), Some("session2"));
 
+        assert_eq!(sticky.pending_snapshot(None).len(), 2);
+        sticky.finish_pending(vec![(taken[0].clone(), None)]);
         assert!(sticky.has_pending());
-        let taken = sticky.take_pending(None);
+        let taken = sticky.pending_snapshot(None);
         assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].session_id(), Some("session1"));
+        sticky.finish_pending(vec![(taken[0].clone(), None)]);
+        assert!(!sticky.has_pending());
+    }
+
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_cancelled_retry_leaves_pending_in_order() {
+        let sticky = StickyEvents::new(room_id!("!room:localhost").to_owned());
+        let until = now_ms() + 60_000;
+        sticky.park(vec![pending(Some("first"), until), pending(Some("second"), until)]);
+        let retry = async {
+            let _guard = sticky.lock_pending_retries().await;
+            let batch = sticky.pending_snapshot(None);
+            assert_eq!(batch.len(), 2);
+            std::future::pending::<()>().await;
+            drop(batch);
+        };
+        let mut retry = Box::pin(retry);
+        {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(retry.as_mut(), &mut context).is_pending());
+        }
+        drop(retry);
+        let _guard = sticky.lock_pending_retries().await;
+        let batch = sticky.pending_snapshot(None);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].session_id(), Some("first"));
+        assert_eq!(batch[1].session_id(), Some("second"));
+        sticky.finish_pending(vec![(batch[0].clone(), Some(candidate("slot", until)))]);
+        assert_eq!(sticky.live().len(), 1);
+        let remaining = sticky.pending_snapshot(None);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].session_id(), Some("second"));
+    }
+
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_retry_cannot_restore_a_cleared_room_or_consume_a_replay() {
+        let sticky = StickyEvents::new(room_id!("!room:localhost").to_owned());
+        let until = now_ms() + 60_000;
+        let event = pending(Some("session"), until);
+        sticky.activate_keyless();
+        sticky.park(vec![event.clone()]);
+        let old = sticky.pending_snapshot(None);
+        sticky.clear();
+        sticky.activate_keyless();
+        sticky.park(vec![event]);
+        let mut subscriber = sticky.subscribe();
+        sticky.finish_pending(vec![(old[0].clone(), Some(candidate("slot", until)))]);
+        assert!(sticky.live().is_empty());
+        assert_let!(Err(TryRecvError::Empty) = subscriber.try_recv());
+        let fresh = sticky.pending_snapshot(None);
+        assert_eq!(fresh.len(), 1);
+        sticky.finish_pending(vec![(fresh[0].clone(), Some(candidate("slot", until)))]);
+        assert_eq!(sticky.live().len(), 1);
         assert!(!sticky.has_pending());
     }
 
@@ -641,13 +744,15 @@ mod tests {
 
         let now = now_ms();
         // One more than the cap, the oldest first.
-        let mut events = vec![pending(Some("oldest"), now + 60_000)];
-        events.extend((0..MAX_PENDING).map(|_| pending(Some("newer"), now + 60_000)));
-        sticky.park(events);
+        sticky.park(vec![pending(Some("oldest"), now + 60_000)]);
+        let batch = sticky.pending_snapshot(None);
+        sticky.park((0..MAX_PENDING).map(|_| pending(Some("newer"), now + 60_000)).collect());
+        sticky.finish_pending(vec![(batch[0].clone(), Some(candidate("slot", now + 60_000)))]);
+        assert!(sticky.live().is_empty());
 
         // The oldest made way.
-        assert!(sticky.take_pending(Some(&BTreeSet::from(["oldest".to_owned()]))).is_empty());
-        assert_eq!(sticky.take_pending(None).len(), MAX_PENDING);
+        assert!(sticky.pending_snapshot(Some(&BTreeSet::from(["oldest".to_owned()]))).is_empty());
+        assert_eq!(sticky.pending_snapshot(None).len(), MAX_PENDING);
     }
 
     #[cfg(feature = "e2e-encryption")]

@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
+// Modified by Morpheus. See MORPHEUS_PATCH.md in the matrix-sdk-base crate.
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, atomic::AtomicBool},
@@ -122,7 +122,19 @@ impl Room {
         }
 
         let (info, mut reasons) = f(self.clone_info());
+        #[cfg(feature = "unstable-msc4354")]
+        let clear_sticky = info.state() != crate::RoomState::Joined;
         self.info.set(info);
+
+        // Direct leave and classic sync may never reach the sliding extension.
+        // Clear before sending the notable update, while the store guard still
+        // serializes membership changes. Do not create a cache just to clear it.
+        #[cfg(feature = "unstable-msc4354")]
+        if clear_sticky
+            && let Some(sticky) = self.sticky_events_if_any()
+        {
+            sticky.clear();
+        }
 
         if reasons.is_empty() {
             // TODO: remove this block! Read
