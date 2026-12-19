@@ -1120,6 +1120,111 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-1], "a" * 40 + "..." + "b" * 40)
 
 
+class RuntimePinScopeTests(unittest.TestCase):
+    paths = [".github/workflows/package-qa.yml", "packaging/linux/appimage_runtime_build.py",
+             "packaging/linux/runtime-build-host.json", "packaging/linux/runtime-build.json"]
+
+    def setUp(self):
+        root = Path(__file__).resolve().parents[2]
+        self.assertEqual(list(ci_scope.RUNTIME_PIN_INPUTS), self.paths)
+        self.inputs = []
+        for name in self.paths:
+            path = root / name
+            self.assertEqual(path.resolve(), path)
+            self.assertTrue(path.is_file())
+            limit = ci_scope.RUNTIME_PIN_INPUTS[name]
+            with path.open("rb") as stream:
+                data = stream.read(limit + 1)
+            self.assertLessEqual(len(data), limit)
+            self.inputs.append(data)
+
+    def refresh(self):
+        # Inert data only. Refresh one package digest in the manifest and
+        # both workflow tables, then update each link in the hash chain.
+        controller, recipe, host, source = self.inputs
+        old = json.loads(host)["packages"][0]["sha256"].encode()
+        new = hashlib.sha256(b"fixture").hexdigest().encode()
+        digest = lambda data: hashlib.sha256(data).hexdigest().encode()
+        updated = host.replace(old, new)
+        manifest = source.replace(digest(host), digest(updated))
+        return [controller.replace(old, new).replace(digest(host), digest(updated)),
+                recipe.replace(digest(source), digest(manifest)), updated, manifest]
+
+    def test_checked_in_host_controller_and_recipe_pins_agree(self):
+        layout = ci_scope.runtime_pin_layout(*self.inputs)
+        refreshed = self.refresh()
+        self.assertEqual(ci_scope.runtime_pin_layout(*refreshed), layout)
+        for index, original in enumerate(self.inputs):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                stale = refreshed.copy()
+                stale[index] = original
+                ci_scope.runtime_pin_layout(*stale)
+        controller, recipe, host, source = self.inputs
+        digest = json.loads(host)["packages"][0]["sha256"].encode()
+        self.assertEqual(controller.count(digest), 2)
+        for changed in (controller.replace(digest, b"stale", 1),
+                        b"stale".join(controller.rsplit(digest, 1)),
+                        controller.replace(b"PINNED_RUNTIME_HOST_RECHECK", b"OTHER", 1)):
+            with self.assertRaises(ValueError):
+                ci_scope.runtime_pin_layout(changed, recipe, host, source)
+
+    @patch.dict(os.environ, GITHUB_SHA="b" * 40)
+    @patch("scripts.ci_scope.reviewed_workflow_layout_at", return_value=True)
+    @patch("scripts.ci_scope.subprocess.run")
+    @patch("scripts.ci_scope.changed_paths")
+    def test_only_complete_data_refreshes_select_helpers(self, changed, run, layout):
+        before, after = "a" * 40, "b" * 40
+        push = {"before": before, "after": after}
+        pull = {"pull_request": {"base": {"sha": before}, "head": {"sha": "c" * 40}}}
+        blobs, records = {}, []
+        for path, original, update in zip(self.paths, self.inputs, self.refresh()):
+            old, new = [hashlib.sha1(data).hexdigest() for data in (original, update)]
+            blobs.update({old: original, new: update})
+            records.append(f":100644 100644 {old} {new} M\0{path}\0".encode())
+        diff = b"".join(records)
+
+        def git(args, **kwargs):
+            self.assertNotIn("shell", kwargs)
+            if "diff-tree" in args:
+                self.assertEqual(args[-2:], [before, after])
+                return SimpleNamespace(stdout=diff)
+            self.assertEqual(args[-3], "cat-file")
+            data = blobs[args[-1]]
+            return SimpleNamespace(stdout=data if args[-2] == "blob" else str(len(data)).encode() + b"\n")
+
+        run.side_effect = git
+        changed.return_value = (self.paths, False)
+        for event, name in ((push, "push"), (pull, "pull_request")):
+            self.assertEqual(event_selection(event, name), {
+                "native": False, "native_matrix": {"os": []}, "config": False, "wayland": False,
+                "manual": False, "manual_platform": "all", "check_route": "helpers", "matrix_suite": "full",
+            })
+            layout.assert_called_with(after)
+        for identity in [record.split()[3].decode() for record in records]:
+            with patch.dict(blobs, {identity: blobs[identity] + b"# change\n"}):
+                self.assertTrue(event_selection(push, "push")["wayland"])
+        clean = diff
+        for diff in (clean + records[0], clean.replace(b"100644", b"120000", 1),
+                     clean.replace(b"100644", b"160000", 1), clean[:-1]):
+            self.assertTrue(event_selection(push, "push")["wayland"])
+        run.side_effect = subprocess.TimeoutExpired("git", 10)
+        self.assertTrue(event_selection(push, "push")["wayland"])
+        run.reset_mock()
+        layout.return_value = False
+        self.assertTrue(event_selection(push, "push")["wayland"])
+        layout.return_value = True
+        changed.return_value = (self.paths, True)
+        self.assertEqual(event_selection(push, "push")["native_matrix"]["os"], list(PLATFORMS))
+        for extra in ("scripts/package.py", ".github/workflows/ci.yml", "Cargo.lock", "docs/notes.md",
+                      "crates/morpheus-rtc/src/media.rs", "packaging/linux/new.json", ".gitleaksignore"):
+            changed.return_value = (self.paths + [extra], False)
+            self.assertTrue(event_selection(pull, "pull_request")["wayland"])
+        for path in self.paths:
+            changed.return_value = ([other for other in self.paths if other != path], False)
+            self.assertEqual(event_selection(push, "push")["check_route"], "all")
+        run.assert_not_called()
+
+
 class HostProvisionScopeTests(unittest.TestCase):
     # Independently retain the reviewed workflow text, not the classifier's
     # constant. Command, identity and privilege changes must fail closed.
