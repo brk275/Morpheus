@@ -60,21 +60,30 @@ verified against exact size and SHA256 before execution. There is no fallback
 to mutable latest URLs or a user-owned populated cache. The two deployment-tool
 assets use exact public GitHub API asset IDs and constant
 `Accept: application/octet-stream`; only the expected repository paths are
-accepted, without an API token. Deletion fails closed. The linuxdeploy continuous release replaced its deleted October asset; the
-reviewed November asset below retains the same immutable source target. The
-separately pinned AppImage output plugin remains byte-for-byte unchanged:
+accepted, without an API token. Deletion fails closed.
+
+Both December replacements match the x86_64 binaries
+in their respective upstream Actions artifacts. The
+[linuxdeploy build](https://github.com/linuxdeploy/linuxdeploy/actions/runs/46668631235)
+and [plugin build](https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/actions/runs/46669275166)
+retain their previous source revisions. Upstream builds pull mutable inputs, so
+these comparisons establish binary identity without proving reproducibility.
 
 | Component | Asset ID | Immutable source target | SHA256 |
 | --- | ---: | --- | --- |
-| Official linuxdeploy x64 | 699514588 | 07333c6e942c7d71782b66be924c5d867f9dfdfc | df908b19f1ed1cdafa79508d415aa12d6c56ce4d56d4149aa8c09286718706e5 |
-| Official AppImage output plugin | 602435573 | 536b068787179ea901964bd7dabc7bf61e4941c3 | 49d6a17160675a6bd1781699aae6bdf7692d98552e02a3671d2183d10547842e |
+| Official linuxdeploy x64 | 817816807 | 07333c6e942c7d71782b66be924c5d867f9dfdfc | 36afdc02a991409fc418c110ecc23b1d0e89b792b437551d64a165c585efb0a1 |
+| Official AppImage output plugin | 817812036 | 536b068787179ea901964bd7dabc7bf61e4941c3 | 31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098 |
 
 The reviewed tool combination requires the existing exclusive private-cache
-layout: both verified AppImages are adjacent, and linuxdeploy selects the
-unchanged external output plugin from its original AppImage directory before
+layout. Both verified AppImages are adjacent. Linuxdeploy selects the
+external output plugin from its original AppImage directory before
 bundled duplicates. Duplicate plugin metadata probes return without running the
-bundled image builder. This review covers that canonical path, not arbitrary
-standalone use of bundled tools. Fresh Linux package acceptance is still required.
+bundled image builder. This review covers the canonical packaging path. Fresh Linux package acceptance is still required.
+
+Only the final Cargo Packager process uses a 022 umask inside private staging.
+The builder copies the executable and PipeWire library with mode 0755 and
+the icon, resources and notices with mode 0644. The directories holding
+these inputs, the temporary files and the output remain owner only.
 
 The previously pinned standalone runtime asset was deleted. Its later signed
 replacement contained Squashfuse 0.5.2 without the known malformed-image fixes.

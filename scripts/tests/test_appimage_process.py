@@ -49,6 +49,49 @@ class FakeSelector:
 
 
 class ProcessTests(unittest.TestCase):
+    def test_only_payload_copies_get_distribution_permissions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            output = root / "packages"
+            output.mkdir(mode=0o700)
+            runner = M.OwnedRunner(root / "logs")
+            config = P.package_config(P.ROOT, "linux")
+            config.pop("before-packaging-command")
+            config["out-dir"] = str(output)
+            source = root / "notice"
+            P.client.write_new(source, b"notice")
+            destination = "usr/share/doc/example"
+            library = root / P.client.SONAME
+            P.client.write_new(library, b"library", 0o500)
+            config["appimage"] = {"files": {str(source): destination, str(library): P.client.DESTINATION},
+                                  "excluded-libs": ["libpipewire-0.3.so*"]}
+            def digest(data):
+                return P.hashlib.sha256(data).hexdigest()
+            inventory = {"components": {"morpheus-app": {"sha256": digest(b"app")},
+                                        P.client.SONAME: {"sha256": digest(b"library")}},
+                         "notices": {destination: digest(b"notice")}}
+            P.stage_package_payload(root, config, b"app", inventory)
+            self.assertEqual(set(config["appimage"]), {"files", "excludedLibs"})
+            self.assertEqual(config["appimage"]["excludedLibs"], ["libpipewire-0.3.so*"])
+            payload = root / "payload"
+            self.assertEqual((payload / "morpheus-app").stat().st_mode & 0o777, 0o755)
+            self.assertEqual((payload / "icon.png").stat().st_mode & 0o777, 0o644)
+            self.assertEqual((payload / "component-0").stat().st_mode & 0o777, 0o644)
+            self.assertEqual((payload / "component-1").stat().st_mode & 0o777, 0o755)
+            self.assertEqual(library.stat().st_mode & 0o777, 0o500)
+            self.assertEqual(source.stat().st_mode & 0o777, 0o600)
+            with mock.patch.object(runner, "_execute") as execute:
+                runner.package_appimage("/tools/cargo", config, env={})
+                args, options = execute.call_args
+                self.assertTrue(options["distribution"])
+                self.assertEqual(args[1][1:5], ["packager", "--release", "--formats", "appimage"])
+                self.assertEqual(options["env"]["TMPDIR"], str(root / "package-tmp"))
+                for path in (root, output, payload, root / "package-tmp", root / "logs"):
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+                with self.assertRaises(M.CommandFailure):
+                    runner.package_appimage("/tools/cargo", {**config, "out-dir": str(root)}, env={})
+                execute.assert_called_once()
+
     @unittest.skipUnless(sys.platform == "linux", "Linux complete private log snapshot")
     def test_owned_log_snapshot_is_complete_independent_and_scans_once(self):
         import fixture_paths as F
@@ -400,8 +443,8 @@ class DownloadAndEnvironmentTests(unittest.TestCase):
         self.assertTrue(runner.run.call_args.kwargs["binary_output"])
         self.assertNotIn("--header", args)
         api_urls = (
-            "https://api.github.com/repos/linuxdeploy/linuxdeploy/releases/assets/699514588",
-            "https://api.github.com/repos/linuxdeploy/linuxdeploy-plugin-appimage/releases/assets/602435573",
+            "https://api.github.com/repos/linuxdeploy/linuxdeploy/releases/assets/817816807",
+            "https://api.github.com/repos/linuxdeploy/linuxdeploy-plugin-appimage/releases/assets/817812036",
             "https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657374641",
         )
         for api_url in api_urls:
@@ -439,6 +482,39 @@ class DownloadAndEnvironmentTests(unittest.TestCase):
                 "expected_sha256": pin["sha256"], "root": Path("/private"), "environment": {},
                 "stage": "download-linuxdeploy" if pin["cache_name"] == "linuxdeploy-x86_64.AppImage" else "download-appimage-plugin",
             })
+
+    def test_only_pinned_pipewire_commit_api_uses_fixed_patch_header(self):
+        self.assertEqual(M.PIPEWIRE_PATCH_SHA256, P.client.R.UPSTREAM_PATCH_SHA256)
+        self.assertEqual(M.PIPEWIRE_PATCH_API_PATH, "/repos/PipeWire/pipewire/commits/" + P.client.R.COMMIT)
+        url = "https://api.github.com" + M.PIPEWIRE_PATCH_API_PATH
+        payload = b"wrong patch bytes"
+        payload += b"\nMORPHEUS_INPUT_STATUS:200:0\n"
+        runner = SimpleNamespace(run=mock.Mock(return_value=payload))
+        download = M.download_package_input
+        with self.assertRaises(M.CommandFailure) as caught:
+            download(runner, url=url, maximum=32768, expected_sha256=M.PIPEWIRE_PATCH_SHA256,
+                     root=Path("/private"), environment={})
+        # Admit only the fixed route; wrong bytes must still fail its pin.
+        self.assertEqual(caught.exception.reason, "input")
+        runner.run.assert_called_once()
+        argv = runner.run.call_args.args[1]
+        self.assertEqual(argv[-1], url)
+        headers = [argv[i + 1] for i, item in enumerate(argv) if item == "--header"]
+        self.assertEqual(headers, ["Accept: application/vnd.github.patch"])
+        self.assertEqual(argv[argv.index("--proto") + 1], "=https")
+        self.assertEqual(argv[argv.index("--proto-redir") + 1], "=https")
+        self.assertEqual(argv[argv.index("--max-filesize") + 1], "32768")
+        runner.run.reset_mock()
+        for changes in ({"url": url[:-1] + "0"}, {"url": url + "?private=x"},
+                        {"url": url + "/extra"}, {"url": url.replace("PipeWire", "other")},
+                        {"expected_sha256": "0" * 64}, {"maximum": 32769},
+                        {"maximum": 32768.0}, {"expected_size": 2182}):
+            arguments = dict(url=url, maximum=32768, expected_sha256=M.PIPEWIRE_PATCH_SHA256,
+                             root=Path("/private"), environment={})
+            arguments.update(changes)
+            with self.subTest(changes=changes), self.assertRaises(M.CommandFailure):
+                download(runner, **arguments)
+        runner.run.assert_not_called()
 
     def test_invalid_origin_size_or_digest_never_accepted(self):
         runner = SimpleNamespace(run=mock.Mock(return_value=b"asset"))
@@ -606,6 +682,48 @@ class DownloadAndEnvironmentTests(unittest.TestCase):
         private.assert_called_once_with(Path("/private/case"))
         verify.assert_not_called()
         cleanup.assert_called_once()
+
+    def test_installed_capture_socket_budget_accepts_short_root_not_old_provider_layout(self):
+        with mock.patch.object(P.os, "getuid", return_value=1001):
+            P.require_capture_socket_budget(Path("/home/runner/work/_temp/m-ai-12345678"))
+            with self.assertRaises(P.PackageFailure) as error:
+                P.require_capture_socket_budget(Path("/home/runner/work/_temp/morpheus-appimage-capture-12345678"))
+        self.assertEqual(error.exception.reason, "configuration")
+
+    def test_installed_capture_socket_budget_counts_bytes_and_reserves_pid_growth(self):
+        # The fixed Sway suffix is 55 bytes at this UID and widest positive pid_t.
+        # Linux accepts 107 pathname bytes plus NUL, but not 108 pathname bytes.
+        with mock.patch.object(P.os, "getuid", return_value=1001):
+            P.require_capture_socket_budget(Path("/" + "a" * 51))
+            for root in (Path("/" + "a" * 52), Path("/" + "é" * 26)):
+                with self.subTest(root_length=len(str(root))), self.assertRaises(P.PackageFailure) as error:
+                    P.require_capture_socket_budget(root)
+                self.assertEqual(error.exception.reason, "configuration")
+
+    def test_socket_budget_rejection_precedes_namespace_probe_and_native_build(self):
+        import source_bundle_qa as Q
+        with tempfile.TemporaryDirectory() as directory:
+            case = Path(directory)
+            with mock.patch.object(P, "public_hosted_environment"), \
+                    mock.patch.object(P, "controlled_environment", return_value={}), \
+                    mock.patch.object(Q, "guard_native"), \
+                    mock.patch.object(P, "expected_revision", return_value="a" * 40), \
+                    mock.patch.object(P, "verify_checkout"), \
+                    mock.patch.object(P, "command_tools", return_value={}), \
+                    mock.patch.object(P, "owned_tool", return_value="/reviewed/scanner"), \
+                    mock.patch.object(P, "require_capture_socket_budget", side_effect=P.PackageFailure("configuration")) as budget, \
+                    mock.patch.object(P.containment, "containment_check") as containment, \
+                    mock.patch.object(P, "contained") as native, \
+                    mock.patch.object(P.tempfile, "TemporaryDirectory") as temporary, \
+                    self.assertRaises(P.PackageFailure) as error:
+                temporary.return_value.__enter__.return_value = str(case)
+                temporary.return_value.__exit__.return_value = False
+                P.main(["--gitleaks", "/reviewed/scanner"])
+            self.assertEqual(error.exception.reason, "configuration")
+            budget.assert_called_once_with(case.resolve())
+            containment.assert_not_called()
+            native.assert_not_called()
+            temporary.assert_called_once_with(prefix="m-ai-", dir=P.os.environ.get("RUNNER_TEMP"))
 
     def test_readiness_cannot_be_enabled_by_environment(self):
         self.assertTrue(P.INSTALLED_CAPTURE_READY)  # Source review only.

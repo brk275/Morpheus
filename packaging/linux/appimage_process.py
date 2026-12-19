@@ -8,6 +8,7 @@ No output is forwarded to the terminal. Tests replace process/kernel adapters.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,10 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import element_process_namespace as containment
+
+
+PIPEWIRE_PATCH_API_PATH = "/repos/PipeWire/pipewire/commits/800a25a01f99156d7d954f4d7fe1b0a6cf8ae7e3"
+PIPEWIRE_PATCH_SHA256 = "d46d38c905bf18e82515ade96fb4a8ab3fbd62fd0784b92655b21266de343584"
 
 
 class CommandFailure(RuntimeError):
@@ -52,6 +57,30 @@ class OwnedRunner:
     def run(self, stage, argv, *, cwd, env, timeout, output_limit,
             binary_output=False, expected_status=(0,), stdin_bytes=None,
             stderr_limit=8 * 1024 * 1024):
+        return self._execute(stage, argv, cwd=cwd, env=env, timeout=timeout,
+                             output_limit=output_limit, binary_output=binary_output,
+                             expected_status=expected_status, stdin_bytes=stdin_bytes,
+                             stderr_limit=stderr_limit)
+
+    def package_appimage(self, cargo, config, *, env):
+        """Use distribution modes only for the final AppDir inside private staging."""
+        import appimage_client as client
+        root = client.private_directory(self.log_root.parent)
+        output = client.private_directory(root / "packages")
+        if (config.get("out-dir") != str(output) or Path(cargo).name != "cargo"
+                or config.get("binaries-dir") != str(root / "payload")
+                or any(name in config for name in ("before-packaging-command",
+                                                    "before-each-package-command", "after-packaging-command"))):
+            raise CommandFailure("input")
+        temporary = root / "package-tmp"
+        temporary.mkdir(mode=0o700)
+        argv = [cargo, "packager", "--release", "--formats", "appimage", "--config", json.dumps(config)]
+        return self._execute("package", argv, cwd=ROOT, env={**env, "TMPDIR": str(temporary)},
+                             timeout=900, output_limit=8 * 1024 * 1024, distribution=True)
+
+    def _execute(self, stage, argv, *, cwd, env, timeout, output_limit,
+                 binary_output=False, expected_status=(0,), stdin_bytes=None,
+                 stderr_limit=8 * 1024 * 1024, distribution=False):
         self.assert_containment()
         if (not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", stage)
                 or not argv or not all(isinstance(value, str) and "\0" not in value for value in argv)
@@ -93,7 +122,7 @@ class OwnedRunner:
             process = subprocess.Popen(argv, cwd=cwd, env=env,
                                        stdin=input_file if input_file is not None else subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       start_new_session=True, umask=0o077)
+                                       start_new_session=True, umask=0o022 if distribution else 0o077)
             for stream, kind in ((process.stdout, "stdout"), (process.stderr, "stderr")):
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, kind)
@@ -228,15 +257,20 @@ def download_package_input(runner, *, url, maximum, root, environment,
     from urllib.parse import urlsplit
     try:
         parsed = urlsplit(url)
-        api_asset = parsed.hostname == "api.github.com"
+        api_host = parsed.hostname == "api.github.com"
+        api_asset = api_host and re.fullmatch(
+            r"/repos/(?:linuxdeploy/linuxdeploy|linuxdeploy/linuxdeploy-plugin-appimage|"
+            r"AppImage/type2-runtime)/releases/assets/[1-9][0-9]{0,19}", parsed.path)
+        api_patch = (api_host and parsed.path == PIPEWIRE_PATCH_API_PATH
+                     and type(maximum) is int and maximum == 32768
+                     and expected_sha256 == PIPEWIRE_PATCH_SHA256
+                     and expected_size in (None, 2181))
         valid_url = (type(url) is str and parsed.scheme == "https"
                      and parsed.username is None and parsed.password is None
                      and parsed.hostname in {"github.com", "api.github.com", "archive.ubuntu.com", "zlib.net"}
                      and parsed.port in (None, 443) and not parsed.fragment and not parsed.query
                      and (parsed.hostname != "zlib.net" or parsed.path == "/fossils/zlib-1.3.2.tar.gz")
-                     and (not api_asset or re.fullmatch(
-                         r"/repos/(?:linuxdeploy/linuxdeploy|linuxdeploy/linuxdeploy-plugin-appimage|"
-                         r"AppImage/type2-runtime)/releases/assets/[1-9][0-9]{0,19}", parsed.path)))
+                     and (not api_host or api_asset or api_patch))
     except (TypeError, ValueError):
         raise CommandFailure("input") from None
     if (not valid_url or type(maximum) is not int
@@ -246,7 +280,8 @@ def download_package_input(runner, *, url, maximum, root, environment,
             or (expected_size is not None and
                 (type(expected_size) is not int or not 1 <= expected_size <= maximum))):
         raise CommandFailure("input")
-    headers = (["--header", "Accept: application/octet-stream", "--header", "Cache-Control: no-cache"]
+    headers = (["--header", "Accept: application/vnd.github.patch"] if api_patch else
+               ["--header", "Accept: application/octet-stream", "--header", "Cache-Control: no-cache"]
                if api_asset else [])
     deadline = time.monotonic() + 125
     transport = {18, 28, 52, 55, 56}
