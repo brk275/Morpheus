@@ -254,8 +254,8 @@ AUTOMATIC_CONTROL_INPUTS = frozenset((
     "scripts/ci_scope.py", "scripts/tests/test_ci_scope.py",
     ".github/workflows/ci.yml", "scripts/tests/test_ci_acceptance.py",
 ))
-REVIEWED_CONTROL_WORKFLOW_SHA256 = "8c47da4d2f68d95e033bbc2fda02aadd4de1e51779ae3ffde50178887237064f"
-REVIEWED_CONTROL_WORKFLOW_BYTES = 76846
+REVIEWED_CONTROL_WORKFLOW_SHA256 = "8f1a42bea634ed0b61d2a2df0fe015ee77d5976d675c9db419f49ba5a01d37d1"
+REVIEWED_CONTROL_WORKFLOW_BYTES = 78034
 
 
 # The shared archive downloader is exercised by the existing four-platform
