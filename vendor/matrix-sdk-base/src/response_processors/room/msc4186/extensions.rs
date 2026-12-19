@@ -285,9 +285,10 @@ impl<'event> StickyEventsCollector<'_, 'event> {
 
                 // The timeline processing couldn't decrypt it, no point in
                 // trying again right away.
-                Some(_) => self.pending.defer(
+                Some(kind) => self.pending.defer(
                     raw,
                     PendingEvent {
+                        diagnostic: PendingEvent::initial_state(kind),
                         keyless_generation: self.keyless_generation,
                         meta,
                         event: raw.clone(),
@@ -297,6 +298,7 @@ impl<'event> StickyEventsCollector<'_, 'event> {
                 // Not processed yet: try to decrypt it.
                 None => {
                     let event = PendingEvent {
+                        diagnostic: "other_pending",
                         keyless_generation: self.keyless_generation,
                         meta,
                         event: raw.clone(),
@@ -343,6 +345,7 @@ fn sticky_resolution_before_parking_releases_the_duplicate_slot() {
     }))
     .unwrap();
     let event = PendingEvent {
+        diagnostic: "other_pending",
         keyless_generation: 1,
         meta: classify(1, &raw).unwrap(),
         event: raw.clone(),

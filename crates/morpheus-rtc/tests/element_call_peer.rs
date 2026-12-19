@@ -401,6 +401,78 @@ fn exact_roster(rtc: &RtcService, room: &str, users: &[&str]) -> bool {
     actual == expected
 }
 
+// Sample the exact encrypted browser membership after a failed deadline.
+// No network fetch, decryption attempt, key request or change to either roster.
+fn late_browser_failure(
+    rtc: &RtcService,
+    late: &RtcService,
+    room: &str,
+    browser: &morpheus_rtc::ParticipantInfo,
+) -> Option<&'static str> {
+    use serde_json::Value;
+
+    let room_id = matrix_sdk::ruma::RoomId::parse(room).ok()?;
+    let alice = rtc.client().get_room(&room_id)?;
+    let carol = late.client().get_room(&room_id)?;
+    let device = browser.device_id.as_deref().filter(|id| !id.is_empty())?;
+    let live = alice.sticky_events().live();
+    // Keep the same event count and size bounds as outgoing_preflight.
+    if live.len() > 512 || live.iter().any(|entry| entry.raw().json().get().len() > 64 * 1024) {
+        return None;
+    }
+    let mut matching = live.into_iter().filter(|entry| {
+        if !matches!(
+            entry.key.event_type.to_string().as_str(),
+            "m.rtc.member" | "org.matrix.msc4143.rtc.member"
+        ) {
+            return false;
+        }
+        let Some(info) = entry.encryption_info() else {
+            return false;
+        };
+        if info.sender.as_str() != browser.user_id
+            || entry.key.sender != info.sender
+            || info.sender_device.as_deref().map(|id| id.as_str()) != Some(device)
+        {
+            return false;
+        }
+        let Ok(Some(content)) = entry.raw().get_field::<Value>("content") else {
+            return false;
+        };
+        // Legacy Element joins omit membership. Use the actual member.id,
+        // never a claimed device or an assumed equivalence with the sticky key.
+        let slot = content.get("slot_id").and_then(Value::as_str);
+        let app = content.pointer("/application/type").and_then(Value::as_str);
+        let member = content.pointer("/member/id").and_then(Value::as_str);
+        let status = content.pointer("/member/membership");
+        matches!(slot, Some(ELEMENT_ROOM_SLOT_ID | NATIVE_ROOM_SLOT_ID))
+            && app == Some("m.call")
+            && member == Some(browser.member_id.as_str())
+            && status.is_none_or(|value| value.as_str() == Some("join"))
+    });
+    let event_id = matching.next()?.event_id;
+    if matching.next().is_some() {
+        return None;
+    }
+    let carol_map = carol.sticky_events();
+    let state = carol_map.diagnostic_event_state(event_id.as_str());
+    // Discard the sample if Alice's event expired or was replaced during it.
+    let alice_map = alice.sticky_events();
+    if alice_map.diagnostic_event_state(event_id.as_str()) != "live" {
+        return None;
+    }
+    Some(match state {
+        "live" => "late_browser_live",
+        "missing_session" => "late_browser_missing_session",
+        "withheld" => "late_browser_withheld",
+        "unknown_index" => "late_browser_unknown_index",
+        "other_pending" => "late_browser_other_pending",
+        "absent" => "late_browser_absent",
+        "ambiguous" => "late_browser_ambiguous",
+        _ => return None,
+    })
+}
+
 async fn group_and_screen(
     rtc: &mut RtcService,
     root: &std::path::Path,
@@ -473,15 +545,45 @@ async fn group_and_screen(
         .await
         .expect("Late-peer join failed");
     eprintln!("MORPHEUS_ELEMENT_NATIVE_STAGE group_roster");
-    timeout(Duration::from_secs(90), async {
+    let convergence = timeout(Duration::from_secs(90), async {
         while !exact_roster(rtc, room, &[&alice.user_id, &bob.user_id, &carol.user_id])
             || !exact_roster(&late, room, &[&alice.user_id, &bob.user_id, &carol.user_id])
         {
             sleep(Duration::from_millis(200)).await;
         }
     })
-    .await
-    .expect("Three-member native rosters did not converge");
+    .await;
+    if convergence.is_err() {
+        let users = [&alice.user_id[..], &bob.user_id[..], &carol.user_id[..]];
+        let reason = match (rtc.participants(room), late.participants(room)) {
+            (Ok(first), Ok(last)) => {
+                let mut missing = Vec::new();
+                for (members, labels) in [
+                    (&first, ["first_self", "first_browser", "first_late"]),
+                    (&last, ["late_first", "late_browser", "late_self"]),
+                ] {
+                    for (user, label) in users.into_iter().zip(labels) {
+                        if !members.iter().any(|member| member.user_id == user) {
+                            missing.push(label);
+                        }
+                    }
+                }
+                match missing.as_slice() {
+                    [] => "unexpected_roster",
+                    ["late_browser"] if first.len() == 3 && last.len() == 2 => first
+                        .iter()
+                        .find(|member| member.user_id == bob.user_id)
+                        .and_then(|browser| late_browser_failure(rtc, &late, room, browser))
+                        .unwrap_or("late_browser"),
+                    [only] => *only,
+                    _ => "multiple_missing",
+                }
+            }
+            _ => "unavailable",
+        };
+        eprintln!("MORPHEUS_ELEMENT_NATIVE_STAGE {reason}");
+    }
+    convergence.expect("Three-member native rosters did not converge");
     eprintln!("MORPHEUS_ELEMENT_CHECK native_group_roster=true");
 
     // A newly created device must actually decrypt the already-running sender,
