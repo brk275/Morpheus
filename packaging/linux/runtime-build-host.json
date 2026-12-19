@@ -3176,7 +3176,7 @@
       "package": "autoconf",
       "sha256": "cc3f9f7a1e576173fb59c36652c0a67c6426feae752b352404ba92dfcb1b26c9",
       "size": 338946,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/a/autoconf/autoconf_2.71-3_all.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/a/autoconf/autoconf_2.71-3_all.deb",
       "version": "2.71-3"
     },
     {
@@ -3184,7 +3184,7 @@
       "package": "automake",
       "sha256": "5ae9a98e73545002cd891f028859941af2a3c760cb6190e635c7ef36953912de",
       "size": 558172,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/a/automake-1.16/automake_1.16.5-1.3ubuntu1_all.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/a/automake-1.16/automake_1.16.5-1.3ubuntu1_all.deb",
       "version": "1:1.16.5-1.3ubuntu1"
     },
     {
@@ -3192,7 +3192,7 @@
       "package": "libtool",
       "sha256": "9d1d707179675d38e024bb13613b1d99e0d33fa6c45e5f3bcba19340781781d3",
       "size": 166404,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/libt/libtool/libtool_2.4.7-7build1_all.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/libt/libtool/libtool_2.4.7-7build1_all.deb",
       "version": "2.4.7-7build1"
     },
     {
@@ -3200,7 +3200,7 @@
       "package": "libtool-bin",
       "sha256": "23959c8be74b4433d635c76e61a6c4bb62f10d3899362598c53173e8e57c0f8a",
       "size": 84062,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/libt/libtool/libtool-bin_2.4.7-7build1_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/libt/libtool/libtool-bin_2.4.7-7build1_amd64.deb",
       "version": "2.4.7-7build1"
     },
     {
@@ -3208,7 +3208,7 @@
       "package": "m4",
       "sha256": "30ea715845a1863abd55d11e47ab91513130bf347852d4cdeae69e9d98fa795c",
       "size": 243640,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/m/m4/m4_1.4.19-4build1_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/m/m4/m4_1.4.19-4build1_amd64.deb",
       "version": "1.4.19-4build1"
     },
     {
@@ -3216,7 +3216,7 @@
       "package": "make",
       "sha256": "1fe6a815b56c7b6e9ce4086a363f09444bbd0a0d30e230c453d0b78e44b57a99",
       "size": 179752,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/m/make-dfsg/make_4.3-4.1build2_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/m/make-dfsg/make_4.3-4.1build2_amd64.deb",
       "version": "4.3-4.1build2"
     },
     {
@@ -3224,7 +3224,7 @@
       "package": "meson",
       "sha256": "5a9ab497255cc51f97866c359fc5cc75a1be4890ad376e471ca45d76bbea4803",
       "size": 603950,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/universe/m/meson/meson_1.3.2-1ubuntu1_all.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/universe/m/meson/meson_1.3.2-1ubuntu1_all.deb",
       "version": "1.3.2-1ubuntu1"
     },
     {
@@ -3232,7 +3232,7 @@
       "package": "ninja-build",
       "sha256": "6a17f76a0f75586f1292f6c61a9b07fd0dec963baf6a102b17673f601c6b323a",
       "size": 128926,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/universe/n/ninja-build/ninja-build_1.11.1-2_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/universe/n/ninja-build/ninja-build_1.11.1-2_amd64.deb",
       "version": "1.11.1-2"
     },
     {
@@ -3240,7 +3240,7 @@
       "package": "pkgconf-bin",
       "sha256": "7a812f05ee1610154b433e2ad54f6e4163fcbb306b9fb31afe959afb2e5e1545",
       "size": 20730,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/p/pkgconf/pkgconf-bin_1.8.1-2build1_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/p/pkgconf/pkgconf-bin_1.8.1-2build1_amd64.deb",
       "version": "1.8.1-2build1"
     },
     {
@@ -3256,7 +3256,7 @@
       "package": "cpp-13-x86-64-linux-gnu",
       "sha256": "2ca48bf0c2d6465bc39322899715a85d934b4d7442dd5586a7bebbe3ce0f806b",
       "size": 10714542,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/g/gcc-13/cpp-13-x86-64-linux-gnu_13.3.0-6ubuntu2~24.04.1_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/g/gcc-13/cpp-13-x86-64-linux-gnu_13.3.0-6ubuntu2~24.04.1_amd64.deb",
       "version": "13.3.0-6ubuntu2~24.04.1"
     },
     {
@@ -3264,7 +3264,7 @@
       "package": "gcc-13-x86-64-linux-gnu",
       "sha256": "a134b0319a82d14581b3a14820d2832af4ec9778ed8b9b4ddaeecfb0555ec325",
       "size": 21084546,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/g/gcc-13/gcc-13-x86-64-linux-gnu_13.3.0-6ubuntu2~24.04.1_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/g/gcc-13/gcc-13-x86-64-linux-gnu_13.3.0-6ubuntu2~24.04.1_amd64.deb",
       "version": "13.3.0-6ubuntu2~24.04.1"
     },
     {
@@ -3272,7 +3272,7 @@
       "package": "libgcc-13-dev",
       "sha256": "cd689db2691edaa10f37329307292796bb599e722e0505c79e14caaa1fe9a93a",
       "size": 2680642,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/g/gcc-13/libgcc-13-dev_13.3.0-6ubuntu2~24.04.1_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/g/gcc-13/libgcc-13-dev_13.3.0-6ubuntu2~24.04.1_amd64.deb",
       "version": "13.3.0-6ubuntu2~24.04.1"
     },
     {
@@ -3288,7 +3288,7 @@
       "package": "patch",
       "sha256": "fb7d78ed25c2788a607802270f3c28ac5ed6857bfb6cce9f73ad2cafac9159b3",
       "size": 104048,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/p/patch/patch_2.7.6-7build3_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/p/patch/patch_2.7.6-7build3_amd64.deb",
       "version": "2.7.6-7build3"
     },
     {
@@ -3304,7 +3304,7 @@
       "package": "gcc-13-base",
       "sha256": "e859aca26585bb91113a451f1e66bc0e5283cb08797d679aacc1d936ae6dff8e",
       "size": 51616,
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/g/gcc-13/gcc-13-base_13.3.0-6ubuntu2~24.04.1_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261129T000000Z/pool/main/g/gcc-13/gcc-13-base_13.3.0-6ubuntu2~24.04.1_amd64.deb",
       "version": "13.3.0-6ubuntu2~24.04.1"
     },
     {
