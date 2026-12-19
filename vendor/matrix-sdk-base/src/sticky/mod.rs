@@ -428,10 +428,8 @@ impl StickyEvents {
         if done.is_empty() {
             return;
         }
-        let mut outcomes: std::collections::HashMap<_, _> = done
-            .iter_mut()
-            .map(|(event, result)| (Arc::as_ptr(event), result.take()))
-            .collect();
+        let mut outcomes: std::collections::HashMap<_, _> =
+            done.iter_mut().map(|(event, result)| (Arc::as_ptr(event), result.take())).collect();
         let mut state = self.inner.state.lock().unwrap();
         let now = now_ms();
         let mut resolved = Vec::new();

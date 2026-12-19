@@ -130,9 +130,7 @@ impl Room {
         // Clear before sending the notable update, while the store guard still
         // serializes membership changes. Do not create a cache just to clear it.
         #[cfg(feature = "unstable-msc4354")]
-        if clear_sticky
-            && let Some(sticky) = self.sticky_events_if_any()
-        {
+        if clear_sticky && let Some(sticky) = self.sticky_events_if_any() {
             sticky.clear();
         }
 

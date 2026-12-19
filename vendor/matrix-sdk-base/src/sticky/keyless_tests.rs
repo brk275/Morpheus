@@ -261,9 +261,7 @@ async fn test_keyless_commit_releases_capacity_before_retry_cancellation() {
     let guard = bob.olm_machine().await;
     let e2ee = E2EE::new(guard.as_ref(), &bob.decryption_settings, false);
     let result = decrypt(&e2ee, sticky.room_id(), pending.clone()).await;
-    let Decryption::Keyless(receipt) = result else {
-        panic!("expected keyless SDK decryption")
-    };
+    let Decryption::Keyless(receipt) = result else { panic!("expected keyless SDK decryption") };
     drop(guard);
     let info = receipt.encryption_info().unwrap().clone();
     sticky.park(vec![pending.clone(), pending.clone()]);
