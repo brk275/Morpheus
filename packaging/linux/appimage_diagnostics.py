@@ -280,6 +280,20 @@ class Progress:
 # or proof of a root cause. Only fixed tokens leave this post-scan reducer;
 # arbitrary paths, captured child output and foreign exception properties do not.
 PACKAGER_ERROR_MARKERS = {
+    # Fixed tool phrases only. The output remains a post-scan set of labels.
+    "appdir_modes": b"ERROR(S) in the AppDir, nothing was changed and no AppImage was created.",
+    "runtime_read": b"Unable to load provided runtime file",
+    "runtime_fetch": b"Failed to download runtime file",
+    "squashfs": b"sfs_mksquashfs error",
+    "tool_extract": b"Failed to extract AppImage",
+    "plugin_missing": b"Could not find plugin:",
+    "plugin_failed": b"Failed to run plugin:",
+    "tool_missing": b"Could not find appimagetool in PATH",
+    "tool_started": b"Generating squashfs...",
+    "deploy_dependencies": b"Failed to deploy dependencies for existing files",
+    "deploy_strip": b"Strip call failed:",
+    "deploy_rpath": b"Failed to set rpath in ELF file:",
+    "tool_space": b"No space left on device",
     "appimage_script": b"Error running bundle_appimage.sh script:",
     "square_icon": b"Could not find a square icon to use as AppImage icon",
     "main_binary": b"Could not find the main binary in list of provided binaries",

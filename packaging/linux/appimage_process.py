@@ -8,6 +8,7 @@ No output is forwarded to the terminal. Tests replace process/kernel adapters.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -64,6 +65,22 @@ class OwnedRunner:
                              expected_status=expected_status, stdin_bytes=stdin_bytes,
                              stderr_limit=stderr_limit)
 
+    def package_appimage(self, cargo, config, *, env):
+        """Use distribution modes only for the final AppDir inside private staging."""
+        import appimage_client as client
+        root = client.private_directory(self.log_root.parent)
+        output = client.private_directory(root / "packages")
+        if (config.get("out-dir") != str(output) or Path(cargo).name != "cargo"
+                or config.get("binaries-dir") != str(root / "payload")
+                or any(name in config for name in ("before-packaging-command",
+                                                    "before-each-package-command", "after-packaging-command"))):
+            raise CommandFailure("input")
+        temporary = root / "package-tmp"
+        temporary.mkdir(mode=0o700)
+        argv = [cargo, "packager", "--release", "--formats", "appimage", "--config", json.dumps(config)]
+        return self._execute("package", argv, cwd=ROOT, env={**env, "TMPDIR": str(temporary)},
+                             timeout=900, output_limit=8 * 1024 * 1024, distribution=True)
+
     def source_archive(self, revision, *, cwd, env):
         """Read only the selected source tree with the canonical export budget.
 
@@ -98,7 +115,7 @@ class OwnedRunner:
 
     def _execute(self, stage, argv, *, cwd, env, timeout, output_limit,
                  binary_output=False, expected_status=(0,), stdin_bytes=None,
-                 stderr_limit=8 * 1024 * 1024):
+                 stderr_limit=8 * 1024 * 1024, distribution=False):
         self.assert_containment()
         if (not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", stage)
                 or not argv or not all(isinstance(value, str) and "\0" not in value for value in argv)
@@ -140,7 +157,7 @@ class OwnedRunner:
             process = subprocess.Popen(argv, cwd=cwd, env=env,
                                        stdin=input_file if input_file is not None else subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       start_new_session=True, umask=0o077)
+                                       start_new_session=True, umask=0o022 if distribution else 0o077)
             for stream, kind in ((process.stdout, "stdout"), (process.stderr, "stderr")):
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, kind)

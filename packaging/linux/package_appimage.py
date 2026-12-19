@@ -162,6 +162,43 @@ def exact_artifact(directory):
     return artifact
 
 
+def stage_package_payload(root, config, binary_bytes, inventory):
+    """Copy only shipping inputs. Cargo Packager preserves source file modes."""
+    payload = client.private_directory(root) / "payload"
+    payload.mkdir(mode=0o700)
+    if (config.get("binaries") != [{"path": "morpheus-app", "main": True}]
+            or config.get("icons") != ["assets/icon.png", "assets/icon.icns", "assets/icon.ico"]
+            or config.get("resources") != ["themes/aurora.toml", "LICENSE", "licenses/Symphonia-MPL-2.0.txt",
+                                           "licenses/Symphonia-NOTICE.txt"]):
+        raise PackageFailure("configuration")
+    if hashlib.sha256(binary_bytes).hexdigest() != inventory["components"]["morpheus-app"]["sha256"]:
+        raise PackageFailure("identity")
+    client.write_new(payload / "morpheus-app", binary_bytes, 0o755)
+    config["binaries-dir"] = str(payload)
+
+    # The Linux backend uses the PNG and places each resource at its basename.
+    for key, names in (("icons", ["assets/icon.png"]), ("resources", config["resources"])):
+        copies = []
+        for name in names:
+            target = payload / Path(name).name
+            client.write_new(target, client.read_regular(ROOT / name, 8 * 1024 * 1024), 0o644)
+            copies.append(str(target))
+        config[key] = copies
+
+    files = {}
+    for index, (source, destination) in enumerate(config["appimage"]["files"].items()):
+        is_client = destination == client.DESTINATION
+        expected = (inventory["components"][client.SONAME]["sha256"] if is_client
+                    else inventory["notices"].get(destination))
+        data = client.read_regular(Path(source), 64 * 1024 * 1024)
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise PackageFailure("identity")
+        target = payload / f"component-{index}"
+        client.write_new(target, data, 0o755 if is_client else 0o644)
+        files[str(target)] = destination
+    config["appimage"]["files"] = files
+
+
 def build_unsigned(runner, root, *, tools, environment, notices, target=None, update=None):
     """Complete build stage; final capture gate is called separately by owner.
 
@@ -226,9 +263,8 @@ def build_unsigned(runner, root, *, tools, environment, notices, target=None, up
         raise PackageFailure("identity")
     notice_record = notices.prepare(runner, root, binary, stage, source_metadata, config, package_environment,
                                     runtime_metadata=runtime_metadata)
-    runner.run("package", [tools["cargo"], "packager", "--release", "--formats", FORMAT,
-               "--config", json.dumps(config)], cwd=ROOT, env=package_environment, timeout=900,
-               output_limit=8 * 1024 * 1024)
+    stage_package_payload(root, config, binary_bytes, notice_record)
+    runner.package_appimage(tools["cargo"], config, env=package_environment)
     tool_receipts = client.verify_tools_after(root, payloads, runtime)
     artifact = exact_artifact(output)
     embedded_runtime = runtime_builder.verify_embedded(artifact, runtime)
