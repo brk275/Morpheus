@@ -127,7 +127,9 @@
       "upstream_url": "https://github.com/AccessKit/accesskit/blob/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE.chromium"
     }
   ],
-  "reviewed_patch_sha256": "18e9eada5f93d29fb0c769184b433fb1b76c9f06f3f47eea8475b7301e457a89",
+  "reviewed_patch_sha256": "f4583bf316f8f89e38799ac6045dcbe5120f6efc6505210f74acb6343fb47cbb",
+  "patch_format": "Concatenate unified diffs in modifications order using Python difflib.diff_bytes(unified_diff), splitlines(keepends=True), labels a/<path> and b/<path>, three lines of context.",
+  "previous_reviewed_patch_sha256": "18e9eada5f93d29fb0c769184b433fb1b76c9f06f3f47eea8475b7301e457a89",
   "modifications": [
     "src/adapter.rs",
     "src/node.rs"
@@ -136,7 +138,9 @@
     "Visible enabled/read-write textual inputs with their own string SetValue capability expose EditableText.",
     "SetTextContents rejects more than1048576UTF8bytes; live node/ancestor eligibility and request construction share one tree lock, dropped before action dispatch.",
     "Password input requires neither readable value nor text ranges.",
-    "Unit coverage verifies unicode/password identity and dispatch after lock release, state/lifecycle/hidden/disabled/numeric/defunct/size refusal."
+    "Unit coverage verifies unicode/password identity and dispatch after lock release, state/lifecycle/hidden/disabled/numeric/defunct/size refusal.",
+    "Keep AT-SPI registrations for controls moved out of a disappearing subtree and restore focused controls when they become reachable again.",
+    "Filter transition tests check interface and cache callbacks for retained, hidden and reparented children."
   ],
   "dependencies": "Exact same locked versions and original normalized manifests; no build hooks, new dependencies or feature changes."
 }

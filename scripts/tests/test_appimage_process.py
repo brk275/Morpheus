@@ -820,6 +820,46 @@ class DownloadAndEnvironmentTests(unittest.TestCase):
 
 
 class PackageConfigPreflightTests(unittest.TestCase):
+    def test_only_payload_copies_get_distribution_permissions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            output = root / "packages"
+            output.mkdir(mode=0o700)
+            runner = M.OwnedRunner(root / "logs")
+            config = P.package_config(P.ROOT, "linux")
+            config.pop("before-packaging-command")
+            config["out-dir"] = str(output)
+            source = root / "notice"
+            P.client.write_new(source, b"notice")
+            destination = "usr/share/doc/example"
+            library = root / P.client.SONAME
+            P.client.write_new(library, b"library", 0o500)
+            config["appimage"] = {"files": {str(source): destination, str(library): P.client.DESTINATION}}
+            def digest(data):
+                return P.hashlib.sha256(data).hexdigest()
+            inventory = {"components": {"morpheus-app": {"sha256": digest(b"app")},
+                                        P.client.SONAME: {"sha256": digest(b"library")}},
+                         "notices": {destination: digest(b"notice")}}
+            P.stage_package_payload(root, config, b"app", inventory)
+            payload = root / "payload"
+            self.assertEqual((payload / "morpheus-app").stat().st_mode & 0o777, 0o755)
+            self.assertEqual((payload / "icon.png").stat().st_mode & 0o777, 0o644)
+            self.assertEqual((payload / "component-0").stat().st_mode & 0o777, 0o644)
+            self.assertEqual((payload / "component-1").stat().st_mode & 0o777, 0o755)
+            self.assertEqual(library.stat().st_mode & 0o777, 0o500)
+            self.assertEqual(source.stat().st_mode & 0o777, 0o600)
+            with mock.patch.object(runner, "_execute") as execute:
+                runner.package_appimage("/tools/cargo", config, env={})
+                args, options = execute.call_args
+                self.assertTrue(options["distribution"])
+                self.assertEqual(args[1][1:5], ["packager", "--release", "--formats", "appimage"])
+                self.assertEqual(options["env"]["TMPDIR"], str(root / "package-tmp"))
+                for path in (root, output, payload, root / "package-tmp", root / "logs"):
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+                with self.assertRaises(M.CommandFailure):
+                    runner.package_appimage("/tools/cargo", {**config, "out-dir": str(root)}, env={})
+                execute.assert_called_once()
+
     def test_real_cli_parse_preflight_precedes_native_build_and_keeps_actual_formats(self):
         import copy
         import json

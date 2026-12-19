@@ -123,7 +123,8 @@ class PackageKeyboardMockTests(unittest.TestCase):
                 smoke.keyboard_report(raw)
 
     def test_appearance_checkpoints_are_closed_failure_facts_not_success(self):
-        for step in ("appearance_reach_scale", "appearance_initial_scale", "appearance_saved_scale",
+        for step in ("appearance_mount", "appearance_trigger", "appearance_reach_scale", "appearance_target",
+                     "appearance_initial_scale", "appearance_saved_scale",
                      "appearance_invalid_notice", "appearance_invalid_retained", "appearance_restored"):
             value = report(status="failed", phase="appearance_config", appearance_config=False,
                            normal_window_close=False, diagnostic=diagnostic(step=step, failure="wait_timeout"))
@@ -296,21 +297,29 @@ class KeyboardFlowMockTests(unittest.TestCase):
                 ui.appearance_keyboard(driver, config)
             self.assertEqual(config.read_bytes(), valid)
 
-    def navigation_driver(self, names):
+    def navigation_driver(self, names, nodes=None):
+        nodes = nodes or [object() for _ in names]
         class Navigation:
             index = 0
             keys = []
-            def focused_name(self):
-                return names[min(self.index, len(names) - 1)]
+            diagnostics = ui.Diagnostics({})
+            def focused_control(self):
+                position = min(self.index, len(names) - 1)
+                if names[position] is not None:
+                    return nodes[position], names[position]
             def key(self, key):
                 self.keys.append(key)
                 self.index += 1
             def wait_for(self, predicate):
-                if not predicate():
+                result = predicate()
+                if not result:
                     raise ui.DiagnosticFailure("wait_timeout")
+                return result
             def wait(self, label):
-                if self.focused_name() != label:
+                node, name = self.focused_control()
+                if name != label:
                     raise RuntimeError("offscreen selector queried before focus")
+                return node
         return Navigation()
 
     def test_tab_reveals_target_before_querying_offscreen_selector(self):
@@ -318,10 +327,47 @@ class KeyboardFlowMockTests(unittest.TestCase):
         ui.AccessibleUI.tab_to(driver, "Increase font scale", limit=2)
         self.assertEqual(driver.keys, ["Tab", "Tab"])
 
+    def test_tab_distinguishes_identically_named_controls_and_rejects_renames(self):
+        target = "Increase font scale"
+        driver = self.navigation_driver(["same", "same", target])
+        ui.AccessibleUI.tab_to(driver, target, limit=2)
+        self.assertEqual(driver.keys, ["Tab", "Tab"])
+        self.assertEqual(driver.diagnostics.value["step"], "appearance_target")
+        node = object()
+        driver = self.navigation_driver(["same", target], [node, node])
+        with self.assertRaises(ui.DiagnosticFailure) as error:
+            ui.AccessibleUI.tab_to(driver, target)
+        self.assertEqual(error.exception.code, "wait_timeout")
+        self.assertEqual(driver.diagnostics.value["operation"], "focus_unchanged")
+        self.assertEqual(driver.keys, ["Tab"])
+
+    def test_tab_rejects_target_replaced_before_unique_lookup(self):
+        driver = self.navigation_driver(["Increase font scale"])
+        driver.wait = Mock(return_value=object())
+        with self.assertRaises(ui.DiagnosticFailure) as error:
+            ui.AccessibleUI.tab_to(driver, "Increase font scale")
+        self.assertEqual(error.exception.code, "focus_changed")
+        self.assertEqual(driver.keys, [])
+
+    def test_tab_retries_incomplete_observations_without_repeating_input(self):
+        driver = fake_driver()
+        driver.key = Mock()
+        target, node = "Increase font scale", object()
+        driver.focused_control = Mock(side_effect=[
+            ui.IncompleteTraversal(), (object(), "Open settings"),
+            ui.IncompleteTraversal(), (node, target),
+        ])
+        driver.wait = Mock(return_value=node)
+        with patch.object(smoke, "process_status", return_value=None), patch.object(ui.time, "sleep"):
+            driver.tab_to(target, limit=1)
+        driver.key.assert_called_once_with("Tab")
+        driver.wait.assert_called_once_with(target)
+
     def test_tab_budget_never_activates_an_unrelated_control(self):
         driver = self.navigation_driver(["Open settings", "first", "second", "third"])
-        with self.assertRaises(ui.DiagnosticFailure):
+        with self.assertRaises(ui.DiagnosticFailure) as error:
             ui.AccessibleUI.tab_to(driver, "Increase font scale", limit=2)
+        self.assertEqual(error.exception.code, "tab_limit")
         self.assertEqual(driver.keys, ["Tab", "Tab"])
 
     def test_tab_target_still_requires_unambiguous_complete_selector(self):
@@ -366,10 +412,11 @@ class KeyboardFlowMockTests(unittest.TestCase):
             ui.appearance_keyboard(driver, config, diagnostics)
             driver.focus.assert_called_once_with("Open settings")
             driver.tab_to.assert_called_once_with("Increase font scale")
-            driver.expect_focus.assert_called_once_with("Increase font scale")
+            self.assertEqual(driver.expect_focus.call_args_list, [call("Open settings"), call("Increase font scale")])
             self.assertEqual(driver.key.call_args_list, [call("Return"), call("space")])
             self.assertEqual([c.args[0] for c in diagnostics.step.call_args_list], [
-                "appearance", "appearance_reach_scale", "appearance_initial_scale", "appearance_saved_scale",
+                "appearance", "appearance_mount", "appearance_trigger", "appearance_reach_scale",
+                "appearance_initial_scale", "appearance_saved_scale",
                 "appearance_invalid_notice", "appearance_invalid_retained", "appearance_restored",
             ])
             self.assertEqual(config.read_text(), "[appearance]\nscale_percent = 120\n")

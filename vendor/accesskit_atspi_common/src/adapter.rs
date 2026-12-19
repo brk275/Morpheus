@@ -27,6 +27,26 @@ use std::{
     },
 };
 
+// A focused node passes the consumer filter even when a hidden ancestor
+// prevents clients from reaching it through the window's filtered children.
+fn registration_filter(node: &Node) -> FilterResult {
+    if !node.is_focused() {
+        return filter(node);
+    }
+    let mut current = *node;
+    while let Some(parent) = current.parent() {
+        if filter(&parent) == FilterResult::ExcludeSubtree {
+            return FilterResult::ExcludeSubtree;
+        }
+        current = parent;
+    }
+    if current.is_root() {
+        FilterResult::Include
+    } else {
+        FilterResult::ExcludeSubtree
+    }
+}
+
 struct AdapterChangeHandler<'a> {
     adapter: &'a Adapter,
     added_nodes: HashSet<NodeId>,
@@ -111,9 +131,18 @@ impl<'a> AdapterChangeHandler<'a> {
         }
     }
 
-    fn remove_subtree(&mut self, node: &Node) {
+    fn remove_subtree(&mut self, node: &Node, next: &TreeState) {
         for child in node.filtered_children(&filter) {
-            self.remove_subtree(&child);
+            self.remove_subtree(&child, next);
+        }
+        // A child can move out of this subtree in the same update that hides
+        // its old parent. Its own update only changes the interface delta, so
+        // unregistering Accessible here would leave a dangling D-Bus path.
+        if next
+            .node_by_id(node.id())
+            .is_some_and(|current| registration_filter(&current) == FilterResult::Include)
+        {
+            return;
         }
         self.remove_node(node);
     }
@@ -279,15 +308,15 @@ impl<'a> AdapterChangeHandler<'a> {
 
 impl TreeChangeHandler for AdapterChangeHandler<'_> {
     fn node_added(&mut self, node: &Node) {
-        if filter(node) == FilterResult::Include {
+        if registration_filter(node) == FilterResult::Include {
             self.add_node(node);
         }
     }
 
     fn node_updated(&mut self, old_node: &Node, new_node: &Node) {
         self.emit_text_change_if_needed(old_node, new_node);
-        let filter_old = filter(old_node);
-        let filter_new = filter(new_node);
+        let filter_old = registration_filter(old_node);
+        let filter_new = registration_filter(new_node);
         if filter_new != filter_old {
             if filter_new == FilterResult::Include {
                 if filter_old == FilterResult::ExcludeSubtree {
@@ -297,7 +326,7 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
                 }
             } else if filter_old == FilterResult::Include {
                 if filter_new == FilterResult::ExcludeSubtree {
-                    self.remove_subtree(old_node);
+                    self.remove_subtree(old_node, new_node.tree_state);
                 } else {
                     self.remove_node(old_node);
                 }
@@ -343,7 +372,7 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
     }
 
     fn node_removed(&mut self, node: &Node) {
-        if filter(node) == FilterResult::Include {
+        if registration_filter(node) == FilterResult::Include {
             self.remove_node(node);
         }
     }
@@ -628,13 +657,26 @@ mod tests {
         Removed(NodeId),
     }
 
+    #[derive(Clone, Default)]
     struct CapturingCallback {
         ops: Arc<Mutex<Vec<CacheOp>>>,
+        registered: Arc<Mutex<Vec<NodeId>>>,
+        unregistered: Arc<Mutex<Vec<NodeId>>>,
     }
 
     impl AdapterCallback for CapturingCallback {
-        fn register_interfaces(&self, _: &Adapter, _: NodeId, _: InterfaceSet) {}
-        fn unregister_interfaces(&self, _: &Adapter, _: NodeId, _: InterfaceSet) {}
+        fn register_interfaces(&self, _: &Adapter, id: NodeId, interfaces: InterfaceSet) {
+            if interfaces.contains(atspi_common::Interface::Accessible) {
+                self.registered.lock().unwrap().push(id);
+            }
+        }
+
+        fn unregister_interfaces(&self, _: &Adapter, id: NodeId, interfaces: InterfaceSet) {
+            if interfaces.contains(atspi_common::Interface::Accessible) {
+                self.unregistered.lock().unwrap().push(id);
+            }
+        }
+
         fn emit_event(&self, _: &Adapter, event: Event) {
             let mut ops = self.ops.lock().unwrap();
             match event {
@@ -657,17 +699,21 @@ mod tests {
     }
 
     fn build(initial: TreeUpdate) -> (Adapter, Arc<Mutex<Vec<CacheOp>>>) {
-        let ops = Arc::new(Mutex::new(Vec::new()));
+        let callback = CapturingCallback::default();
+        let ops = callback.ops.clone();
+        (build_with_callback(initial, callback), ops)
+    }
+
+    fn build_with_callback(initial: TreeUpdate, callback: CapturingCallback) -> Adapter {
         let app_context = AppContext::new(None);
-        let adapter = Adapter::new(
+        Adapter::new(
             &app_context,
-            CapturingCallback { ops: ops.clone() },
+            callback,
             initial,
             false,
             WindowBounds::default(),
             NoOpActionHandler,
-        );
-        (adapter, ops)
+        )
     }
 
     fn initial_tree() -> TreeUpdate {
@@ -806,6 +852,42 @@ mod tests {
         let ops = ops.lock().unwrap();
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0], CacheOp::Added(_)));
+        drop(ops);
+
+        // Focus alone does not make a button below a hidden group reachable.
+        // Moving it into the window must restore its Accessible interface.
+        let group = LocalNodeId(1);
+        let child = LocalNodeId(2);
+        let mut initial = initial_tree();
+        initial.nodes[1].1 = with_children(Role::Group, &[child]);
+        initial.nodes.push((child, Node::new(Role::Button)));
+        initial.focus = child;
+        let callback = CapturingCallback::default();
+        let mut adapter = build_with_callback(initial, callback.clone());
+        adapter.update_window_focus_state(true);
+        let window = adapter.platform_node(adapter.root_id());
+        let parent = adapter.platform_node(window.child_at_index(0).unwrap().unwrap());
+        let child_id = parent.child_at_index(0).unwrap().unwrap();
+        let mut hidden = with_children(Role::Group, &[child]);
+        hidden.set_hidden();
+        let mut hide = update(vec![(group, hidden.clone())]);
+        hide.focus = child;
+        adapter.update(hide);
+        assert_eq!(window.child_count().unwrap(), 0);
+        assert!(callback.unregistered.lock().unwrap().contains(&child_id));
+        callback.registered.lock().unwrap().clear();
+        callback.ops.lock().unwrap().clear();
+        hidden.clear_children();
+        let mut reveal = update(vec![
+            (LocalNodeId(0), with_children(Role::Window, &[group, child])),
+            (group, hidden),
+        ]);
+        reveal.focus = child;
+        adapter.update(reveal);
+        assert_eq!(window.child_at_index(0).unwrap(), Some(child_id));
+        assert_eq!(*callback.registered.lock().unwrap(), vec![child_id]);
+        let added = CacheOp::Added(child_id);
+        assert_eq!(*callback.ops.lock().unwrap(), vec![added]);
     }
 
     #[test]
@@ -818,6 +900,38 @@ mod tests {
         let ops = ops.lock().unwrap();
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0], CacheOp::Removed(_)));
+        drop(ops);
+
+        // One button follows its group offscreen while its sibling moves to
+        // the window. The latter must still answer the parent's child lookup.
+        let group = LocalNodeId(1);
+        let stay = LocalNodeId(2);
+        let moved = LocalNodeId(3);
+        let mut initial = initial_tree();
+        initial.nodes[1].1 = with_children(Role::Group, &[stay, moved]);
+        initial.nodes.push((stay, Node::new(Role::Button)));
+        initial.nodes.push((moved, Node::new(Role::Button)));
+        let callback = CapturingCallback::default();
+        let mut adapter = build_with_callback(initial, callback.clone());
+        let window = adapter.platform_node(adapter.root_id());
+        let group_id = window.child_at_index(0).unwrap().unwrap();
+        let parent = adapter.platform_node(group_id);
+        let stay_id = parent.child_at_index(0).unwrap().unwrap();
+        let moved_id = parent.child_at_index(1).unwrap().unwrap();
+        let mut hidden = with_children(Role::Group, &[stay]);
+        hidden.set_hidden();
+        adapter.update(update(vec![
+            (LocalNodeId(0), with_children(Role::Window, &[group, moved])),
+            (group, hidden),
+        ]));
+        assert_eq!(window.child_count().unwrap(), 1);
+        assert_eq!(window.child_at_index(0).unwrap(), Some(moved_id));
+        let removed = callback.unregistered.lock().unwrap();
+        assert_eq!(*removed, vec![stay_id, group_id]);
+        assert_eq!(
+            *callback.ops.lock().unwrap(),
+            vec![CacheOp::Removed(stay_id), CacheOp::Removed(group_id)]
+        );
     }
 
     struct EditableCallback {
