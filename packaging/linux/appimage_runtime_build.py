@@ -23,7 +23,7 @@ import appimage_client as client
 from appimage_process import download_package_input as download
 
 
-MANIFEST_SHA256 = "1ea9da98e5a0976bb039be5edc882503add202769ebded2affb01f274e8e6a81"
+MANIFEST_SHA256 = "6d16dd054d2a1dfb0fc6505ae2e8a113ce82c7578d86af17814c2dce7010a8e8"
 NOTICE_DIR = "usr/share/doc/morpheus-app/appimage-runtime"
 MAX_RUNTIME = 4 * 1024 * 1024
 
