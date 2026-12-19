@@ -247,6 +247,123 @@ def automatic_route(paths, force_all=False):
     return "desktop" if changed & AUTOMATIC_DESKTOP_INPUTS else "helpers"
 
 
+# The static AppImage runtime is built exclusively by manual Linux package QA.
+# Only coordinated host pin refreshes are data-only. Do not exempt the host
+# manifest from classify(): partial changes, other files and unknown layouts
+# keep their ordinary checks. Installed package and release QA remain required.
+RUNTIME_PIN_INPUTS = {
+    ".github/workflows/package-qa.yml": 65536,
+    "packaging/linux/appimage_runtime_build.py": 32768,
+    "packaging/linux/runtime-build-host.json": 262144,
+    "packaging/linux/runtime-build.json": 32768,
+}
+
+
+def runtime_pin_layout(controller, recipe, host_bytes, manifest):
+    """Verify all copies of the pins and return the remaining inputs for comparison."""
+    def unique(data, literal, marker):
+        if data.count(literal) != 1:
+            raise ValueError("Missing or ambiguous AppImage runtime pin")
+        return data.replace(literal, b"\n\0" + marker + b"\0\n")
+
+    def distinct(entries):
+        result = dict(entries)
+        if len(result) != len(entries):
+            raise ValueError("Duplicate runtime host key")
+        return result
+
+    if any(b"\0" in data for data in (controller, recipe, host_bytes, manifest)):
+        raise ValueError("Binary runtime input")
+    host = json.loads(host_bytes.decode("utf-8"), object_pairs_hook=distinct)
+    if host["schema"] != 1 or len(host["packages"]) != 18 or len(host["files"]) != 634:
+        raise ValueError("Unexpected runtime host inventory")
+    rows = []
+    for index, pin in enumerate(host["packages"], 1):
+        name = pin["package"]
+        size, digest = pin.pop("size"), pin.pop("sha256")
+        version, url = pin.pop("version"), pin.pop("url")
+        if (len(name) > 128 or len(version) > 128 or len(url) > 512
+                or not re.fullmatch(r"[a-z0-9][a-z0-9+.-]+", name)
+                or type(size) is not int or not 0 < size <= 100_000_000
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or not re.fullmatch(r"(?:[0-9]+:)?[0-9][a-zA-Z0-9.+~-]*", version)
+                or not re.fullmatch(r"https://(?:archive\.ubuntu\.com/ubuntu/|"
+                                    r"snapshot\.ubuntu\.com/ubuntu/[0-9]{8}T[0-9]{6}Z/)"
+                                    r"pool/(?:main|universe)/[a-z0-9]+/[a-z0-9][a-z0-9+.-]*/"
+                                    + re.escape(name + "_" + version.split(":")[-1])
+                                    + r"_(?:amd64|all)\.deb", url)):
+            raise ValueError("Invalid runtime host package")
+        rows.append(f"          {index:02}-{name}.deb\t{size}\t{digest}\t{url}\n".encode())
+    if len({pin["package"] for pin in host["packages"]}) != 18:
+        raise ValueError("Duplicate runtime host package")
+    for pin in host["files"].values():
+        size = pin.pop("bytes")
+        if type(size) is not int or size < 0 or not re.fullmatch(r"[0-9a-f]{64}", pin.pop("sha256")):
+            raise ValueError("Invalid runtime file pin")
+
+    host_sha = hashlib.sha256(host_bytes).hexdigest().encode()
+    manifest_sha = hashlib.sha256(manifest).hexdigest().encode()
+    recipe = unique(recipe, b'\nMANIFEST_SHA256 = "' + manifest_sha + b'"\n', b"manifest")
+    manifest = unique(manifest, b'\n  "host_manifest_sha256": "' + host_sha + b'",\n', b"host")
+    for path in (b"$private/runtime-host.json", b"packaging/linux/runtime-build-host.json"):
+        controller = unique(controller, b'\n            echo "' + host_sha + b'  ' + path
+                            + b'" | /usr/bin/sha256sum --check --status\n', path)
+    controller = unique(controller, b'\n              assert hashlib.sha256(manifest).hexdigest() == "'
+                        + host_sha + b'"\n', b"installed")
+    for label in (b"PINNED_RUNTIME_HOST_DEBS", b"PINNED_RUNTIME_HOST_RECHECK"):
+        controller = unique(controller, b"\n            done <<'" + label + b"'\n"
+                            + b"".join(rows) + b"          " + label + b"\n", label)
+    return controller, recipe, json.dumps(host, sort_keys=True), manifest
+
+
+def runtime_pin_refresh_only(paths, event, event_name, force_all=False):
+    if (force_all or len(paths) != len(RUNTIME_PIN_INPUTS) or any(type(path) is not str for path in paths)
+            or set(paths) != RUNTIME_PIN_INPUTS.keys()
+            or event_name not in ("push", "pull_request")):
+        return False
+    candidate = os.environ.get("GITHUB_SHA")
+    command = ["git", "--no-pager", "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
+               "-c", "core.fsmonitor=false"]
+
+    def output(*args):
+        return subprocess.run([*command, *args], check=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=10).stdout
+
+    def blob(identity, limit):
+        size = int(output("cat-file", "-s", identity))
+        if not 0 < size <= limit:
+            raise ValueError("Unexpected runtime input size")
+        data = output("cat-file", "blob", identity)
+        if len(data) != size:
+            raise ValueError("Incomplete runtime input")
+        return data
+
+    try:
+        base = event["before"] if event_name == "push" else event["pull_request"]["base"]["sha"]
+        if (not all(re.fullmatch(r"[0-9a-f]{40}", ref) for ref in (candidate, base))
+                or (event_name == "push" and event["after"] != candidate)
+                or not reviewed_workflow_layout_at(candidate)):
+            return False
+        # Compare the actual merge candidate against its base. The ordinary
+        # path selector may have filtered scanner-only changes to ci.yml.
+        diff = output("diff-tree", "--no-commit-id", "--raw", "-z", "--no-abbrev",
+                      "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none",
+                      "-r", base, candidate)
+        fields = diff.split(b"\0")
+        if len(fields) != 2 * len(paths) + 1 or fields[-1]:
+            return False
+        old, new = [], []
+        for index, (path, limit) in enumerate(RUNTIME_PIN_INPUTS.items()):
+            match = re.fullmatch(rb":100644 100644 ([0-9a-f]{40}) ([0-9a-f]{40}) M", fields[2 * index])
+            if not match or fields[2 * index + 1] != path.encode():
+                return False
+            old.append(blob(match[1].decode(), limit))
+            new.append(blob(match[2].decode(), limit))
+        return runtime_pin_layout(*old) == runtime_pin_layout(*new)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+
+
 # An exact reviewed execution layout, not a blanket workflow exception. The
 # four control inputs are exercised by helpers. Any other workflow bytes or
 # mixed native/security/dependency input retain the existing full route.
@@ -274,6 +391,10 @@ def reviewed_workflow_layout(event, event_name):
         after = head.get("sha") if type(head) is dict else None
     else:
         return False
+    return reviewed_workflow_layout_at(after)
+
+
+def reviewed_workflow_layout_at(after):
     if type(after) is not str or re.fullmatch(r"[0-9a-f]{40}", after) is None:
         return False
     # Only fixed-path immutable Git DATA, never candidate Python or shell.
@@ -649,6 +770,8 @@ def event_selection(event, event_name):
         paths, force_all = changed_paths(event, event_name)
         selected = classify(paths, force_all)
         route = automatic_route(paths, force_all)
+        if route == "all" and runtime_pin_refresh_only(paths, event, event_name, force_all):
+            route = "helpers"
         if route == "all" and reviewed_control_only(paths, event, event_name, force_all):
             route = "helpers"
         if qualified_apply_main_reuse(paths, event, event_name, force_all):
