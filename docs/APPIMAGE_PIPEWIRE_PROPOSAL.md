@@ -75,11 +75,15 @@ these comparisons establish binary identity without proving reproducibility.
 | Official AppImage output plugin | 817812036 | 536b068787179ea901964bd7dabc7bf61e4941c3 | 31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098 |
 
 The reviewed tool combination requires the existing exclusive private-cache
-layout: both verified AppImages are adjacent, and linuxdeploy selects the
+layout. Both verified AppImages are adjacent. Linuxdeploy selects the
 external output plugin from its original AppImage directory before
 bundled duplicates. Duplicate plugin metadata probes return without running the
-bundled image builder. This review covers that canonical path, not arbitrary
-standalone use of bundled tools. Fresh Linux package acceptance is still required.
+bundled image builder. This review covers the canonical packaging path. Fresh Linux package acceptance is still required.
+
+Only the final Cargo Packager process uses a 022 umask inside private staging.
+The builder copies the executable and PipeWire library with mode 0755 and
+the icon, resources and notices with mode 0644. The directories holding
+these inputs, the temporary files and the output remain owner only.
 
 The previously pinned standalone runtime asset was deleted. Its later signed
 replacement contained Squashfuse 0.5.2 without the known malformed-image fixes.

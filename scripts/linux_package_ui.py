@@ -460,15 +460,23 @@ def menu_keyboard(ui, diagnostics=None):
     ui.expect_focus("Switch to ", prefix=True)
     # All transitions to Manage accounts must stay among menu choices. Avoid
     # clicking/focusing that target directly, which would hide broken tab order.
+    def menu_choice(previous=None):
+        name = ui.focused_name()
+        if name is None or name == previous:
+            return None
+        smoke.require(name.startswith("Switch to ") or name in {"Add another Matrix account", "Manage accounts"},
+                      "Account menu tab order escaped")
+        return name
+
+    checkpoint("menu_tab_manage")
+    focused = ui.wait_for(menu_choice)
     for _ in range(16):
-        checkpoint("menu_tab_manage")
-        focused = ui.focused_name()
         if focused == "Manage accounts":
             break
-        smoke.require(focused is not None and (focused.startswith("Switch to ")
-                      or focused == "Add another Matrix account"), "Account menu tab order escaped")
         ui.key("Tab")
-        ui.wait_for(lambda: ui.focused_name() != focused)
+        # A transient gap in focus is not a completed Tab. Use the first
+        # complete observation without re-reading a potentially changing tree.
+        focused = ui.wait_for(lambda previous=focused: menu_choice(previous))
     else:
         raise RuntimeError("Account menu target was not keyboard reachable")
     checkpoint("menu_manage_activate")
@@ -626,7 +634,7 @@ def acceptance(executable, report, diagnostics=None):
                 raise
 
 
-def main():
+def main(report_stream=None):
     report = {"check": "installed_linux_keyboard_atspi", "status": "failed", "phase": "setup",
               "sign_in_semantics": False, "account_menu_keyboard": False, "appearance_config": False,
               "normal_window_close": False, "app_log_public": False, "screen_reader_acceptance": False}
@@ -650,9 +658,19 @@ def main():
         pass
     finally:
         signal.alarm(0)
-        print(json.dumps(report, sort_keys=True), flush=True)
+        print(json.dumps(report, sort_keys=True), file=report_stream, flush=True)
     return 0 if report["status"] == "passed" else 1
 
 
+def run_driver():
+    # Ubuntu's xvfb-run executes its child with 2>&1. Preserve a private,
+    # non-inheritable duplicate for the result before loading AT-SPI. Native
+    # code writes directly to the descriptors, bypassing Python's streams.
+    with os.fdopen(os.dup(1), "w", encoding="utf-8") as report, open(os.devnull, "wb") as sink:
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+        return main(report)
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_driver())

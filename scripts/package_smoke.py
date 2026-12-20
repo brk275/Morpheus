@@ -823,10 +823,10 @@ def linux_display_launch(executable, keyboard=False):
     if not keyboard:
         subprocess.run(command, check=True, timeout=180)
         return
-    # Native accessibility/X11 libraries can print diagnostics outside Python's
-    # exception handler. Keep the whole driver's stream private as well.
+    # Only stdout carries the driver's bounded JSON report. Native AT-SPI
+    # warnings on stderr must stay private and cannot consume its byte limit.
     with tempfile.TemporaryFile() as log:
-        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=240)
+        result = subprocess.run(command, stdout=log, stderr=subprocess.DEVNULL, timeout=240)
         log.seek(0)
         report = keyboard_report(log.read(65537))
     print(json.dumps(report, sort_keys=True), flush=True)
