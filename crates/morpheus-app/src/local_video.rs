@@ -1306,7 +1306,9 @@ mod tests {
     async fn rejoin_preserves_source_failure_and_shutdown_waits_for_workers() {
         let mut session = capture_session();
         session.screen.retraction = Retraction::Failed;
-        session.fail(CaptureKind::Screen, "source lost".into()).await;
+        session
+            .fail(CaptureKind::Screen, "source lost".into())
+            .await;
         session.detach_publications();
         session.joined_new_connection();
         assert_eq!(

@@ -989,8 +989,8 @@ impl Actor {
                 mut accepted,
             } => {
                 if *self.ended.borrow() {
-                    let _ = respond
-                        .send(Err(TransportError::Closed("the engine has ended".into())));
+                    let _ =
+                        respond.send(Err(TransportError::Closed("the engine has ended".into())));
                     return;
                 }
                 // Local tracks always go to the focus we announced in our
