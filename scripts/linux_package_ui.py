@@ -419,6 +419,20 @@ def focus_kind(name):
             "Done": "done", "Add account": "add_account"}.get(name, "other")
 
 
+def wait_until_absent(ui, label):
+    # The button and its same-name caption can coexist while Escape is
+    # being processed. One or more matches still mean "present".
+    def absent():
+        try:
+            return ui.find(label) is None
+        except DiagnosticFailure as error:
+            if error.code != "selector_ambiguous":
+                raise
+            return False
+
+    ui.wait_for(absent)
+
+
 def menu_keyboard(ui, diagnostics=None):
     def checkpoint(step):
         if diagnostics is not None:
@@ -437,7 +451,7 @@ def menu_keyboard(ui, diagnostics=None):
     checkpoint("menu_escape")
     ui.key("Escape")
     checkpoint("menu_escape_hidden")
-    ui.wait_for(lambda: ui.find("Manage accounts") is None)
+    wait_until_absent(ui, "Manage accounts")
     checkpoint("menu_escape_focus")
     ui.expect_focus(trigger, prefix=True)
     checkpoint("menu_open_space")
@@ -446,15 +460,23 @@ def menu_keyboard(ui, diagnostics=None):
     ui.expect_focus("Switch to ", prefix=True)
     # All transitions to Manage accounts must stay among menu choices. Avoid
     # clicking/focusing that target directly, which would hide broken tab order.
+    def menu_choice(previous=None):
+        name = ui.focused_name()
+        if name is None or name == previous:
+            return None
+        smoke.require(name.startswith("Switch to ") or name in {"Add another Matrix account", "Manage accounts"},
+                      "Account menu tab order escaped")
+        return name
+
+    checkpoint("menu_tab_manage")
+    focused = ui.wait_for(menu_choice)
     for _ in range(16):
-        checkpoint("menu_tab_manage")
-        focused = ui.focused_name()
         if focused == "Manage accounts":
             break
-        smoke.require(focused is not None and (focused.startswith("Switch to ")
-                      or focused == "Add another Matrix account"), "Account menu tab order escaped")
         ui.key("Tab")
-        ui.wait_for(lambda: ui.focused_name() != focused)
+        # A transient gap in focus is not a completed Tab. Use the first
+        # complete observation without re-reading a potentially changing tree.
+        focused = ui.wait_for(lambda previous=focused: menu_choice(previous))
     else:
         raise RuntimeError("Account menu target was not keyboard reachable")
     checkpoint("menu_manage_activate")
