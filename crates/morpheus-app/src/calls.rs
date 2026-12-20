@@ -2853,6 +2853,7 @@ impl CallWorker {
                 Ok((joined, rejoined_controls)) => {
                     info = joined;
                     controls = rejoined_controls;
+                    outgoing.joined_new_connection();
                 }
                 Err(RejoinEnd::Stopped(Ok(()))) => break (CallOutcome::Idle, Ok(())),
                 Err(RejoinEnd::Stopped(Err(error))) => {

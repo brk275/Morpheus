@@ -419,6 +419,20 @@ def focus_kind(name):
             "Done": "done", "Add account": "add_account"}.get(name, "other")
 
 
+def wait_until_absent(ui, label):
+    # The button and its same-name caption can coexist while Escape is
+    # being processed. One or more matches still mean "present".
+    def absent():
+        try:
+            return ui.find(label) is None
+        except DiagnosticFailure as error:
+            if error.code != "selector_ambiguous":
+                raise
+            return False
+
+    ui.wait_for(absent)
+
+
 def menu_keyboard(ui, diagnostics=None):
     def checkpoint(step):
         if diagnostics is not None:
@@ -437,7 +451,7 @@ def menu_keyboard(ui, diagnostics=None):
     checkpoint("menu_escape")
     ui.key("Escape")
     checkpoint("menu_escape_hidden")
-    ui.wait_for(lambda: ui.find("Manage accounts") is None)
+    wait_until_absent(ui, "Manage accounts")
     checkpoint("menu_escape_focus")
     ui.expect_focus(trigger, prefix=True)
     checkpoint("menu_open_space")

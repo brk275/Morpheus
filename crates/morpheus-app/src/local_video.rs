@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::future::BoxFuture;
 #[cfg(target_os = "linux")]
 use morpheus_rtc::CaptureFailureCode;
 use morpheus_rtc::{CameraCapture, MediaError, Publication, RtcService, ScreenCapture, VideoFrame};
@@ -298,12 +299,49 @@ pub(crate) enum LocalVideoEvent {
     Tick,
 }
 
+/// The engine removes the transport track off-actor. Timing out the caller
+/// does not cancel that operation. Never issue a second removal against a
+/// possibly empty local map while the first result is outstanding.
+#[derive(Default)]
+enum Retraction {
+    #[default]
+    Idle,
+    Pending(BoxFuture<'static, Result<(), MediaError>>),
+    Failed,
+}
+
+impl Retraction {
+    async fn settle(&mut self, budget: Duration) -> Result<(), MediaError> {
+        match self {
+            Self::Idle => return Ok(()),
+            Self::Failed => {}
+            Self::Pending(result) => match timeout(budget, result).await {
+                Ok(Ok(())) => {
+                    *self = Self::Idle;
+                    return Ok(());
+                }
+                Ok(Err(_)) => *self = Self::Failed,
+                Err(_) => {
+                    return Err(MediaError::Device(
+                        "still stopping video, try again shortly".into(),
+                    ));
+                }
+            },
+        }
+        Err(MediaError::Device(
+            "could not remove the previous video track, rejoin the call to restart it".into(),
+        ))
+    }
+}
+
 #[derive(Default)]
 struct CaptureSlot {
     generation: u64,
     stop: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
     publication: Option<Publication>,
+    retraction: Retraction,
+    capture_failure: Option<String>,
     started: Option<Instant>,
 }
 
@@ -457,6 +495,25 @@ impl LocalVideoSession {
         self.pause_transmission();
         for kind in [CaptureKind::Camera, CaptureKind::Screen] {
             drop(self.slot_mut(kind).publication.take());
+        }
+    }
+
+    /// The previous connection has closed and a fresh join was installed.
+    /// A stopped source stays stopped. Do not reset an unrelated capture
+    /// failure or report a still-running worker as gone.
+    pub(crate) fn joined_new_connection(&mut self) {
+        for kind in [CaptureKind::Camera, CaptureKind::Screen] {
+            let slot = self.slot_mut(kind);
+            if matches!(slot.retraction, Retraction::Idle) {
+                continue;
+            }
+            slot.retraction = Retraction::Idle;
+            let phase = match slot.capture_failure.take() {
+                Some(message) => CapturePhase::Failed(message),
+                None if slot.worker.is_none() => CapturePhase::Off,
+                None => continue,
+            };
+            self.set_phase(kind, phase, String::new());
         }
     }
 
@@ -693,22 +750,21 @@ impl LocalVideoSession {
     }
 
     async fn stop_inner(&mut self, kind: CaptureKind, wait_worker: bool) -> Result<(), MediaError> {
-        let had_capture = self.slot(kind).worker.is_some() || self.slot(kind).publication.is_some();
-        if had_capture {
+        let slot = self.slot(kind);
+        if slot.worker.is_some()
+            || slot.publication.is_some()
+            || matches!(slot.retraction, Retraction::Pending(_))
+        {
             let source = self.current_state(kind).source;
             self.set_phase(kind, CapturePhase::Stopping, source);
         }
         let slot = self.slot_mut(kind);
         slot.stop_capture();
-        let publication = slot.publication.take();
-        let unpublish = if let Some(publication) = publication {
-            match timeout(UNPUBLISH_TIMEOUT, publication.unpublish()).await {
-                Ok(result) => result,
-                Err(_) => Err(MediaError::Device("timed out unpublishing video".into())),
-            }
-        } else {
-            Ok(())
-        };
+        if let Some(publication) = slot.publication.take() {
+            let removal = async move { publication.unpublish().await };
+            slot.retraction = Retraction::Pending(Box::pin(removal));
+        }
+        let unpublish = slot.retraction.settle(UNPUBLISH_TIMEOUT).await;
         let worker = if wait_worker {
             self.wait_worker(kind, USER_STOP_TIMEOUT).await
         } else {
@@ -722,6 +778,14 @@ impl LocalVideoSession {
             if worker.is_err() {
                 report_screen_failure(kind, CaptureFailureCode::CaptureWorkerShutdown);
             }
+        }
+        let slot = self.slot_mut(kind);
+        if unpublish.is_ok() {
+            slot.capture_failure = None;
+        } else if let Err(error) = &worker
+            && slot.capture_failure.is_none()
+        {
+            slot.capture_failure = Some(error.to_string());
         }
         let result = match (unpublish, worker) {
             (Ok(()), Ok(())) => Ok(()),
@@ -761,6 +825,13 @@ impl LocalVideoSession {
 
     async fn fail(&mut self, kind: CaptureKind, message: String) {
         let stop_result = self.stop(kind).await;
+        let slot = self.slot_mut(kind);
+        if !matches!(slot.retraction, Retraction::Idle) {
+            slot.capture_failure = Some(match slot.capture_failure.take() {
+                Some(worker) => format!("{message}; {worker}"),
+                None => message.clone(),
+            });
+        }
         let message = match stop_result {
             Ok(()) => message,
             Err(error) => format!("{message}; {error}"),
@@ -864,6 +935,13 @@ impl LocalVideoSession {
         self.screen.stop_capture();
         let mut errors = Vec::new();
         for kind in [CaptureKind::Camera, CaptureKind::Screen] {
+            // Stop already reported this error or timeout. The mandatory
+            // full leave closes the connection, and the loop below still
+            // waits for each capture worker. A pending removal owns no
+            // device and cannot replace a live publication.
+            if !matches!(self.slot(kind).retraction, Retraction::Idle) {
+                continue;
+            }
             if let Err(error) = self.stop_inner(kind, false).await {
                 errors.push(error.to_string());
             }
@@ -1170,20 +1248,80 @@ mod tests {
         assert!(denied.requested());
     }
 
-    #[tokio::test]
-    async fn cancelled_or_stale_portal_selection_cannot_restart_capture() {
+    fn capture_session() -> LocalVideoSession {
         let (_, commands) = mpsc::channel(1);
         let (status, _) = watch::channel(LocalVideoStatus {
             token: 7,
             ..Default::default()
         });
-        let mut session = LocalVideoSession::new(
+        LocalVideoSession::new(
             7,
             commands,
             status,
             Arc::new(CaptureStop::default()),
             Arc::new(AtomicUsize::new(0)),
+        )
+    }
+
+    #[tokio::test]
+    async fn timed_out_retraction_keeps_the_original_reply() {
+        let (confirm, reply) = oneshot::channel();
+        let mut removal = Retraction::Pending(Box::pin(async move { reply.await.unwrap() }));
+        assert!(removal.settle(Duration::ZERO).await.is_err());
+        assert!(matches!(removal, Retraction::Pending(_)));
+        confirm.send(Ok(())).unwrap();
+        removal.settle(UNPUBLISH_TIMEOUT).await.unwrap();
+        assert!(matches!(removal, Retraction::Idle));
+    }
+
+    #[tokio::test]
+    async fn failed_retraction_blocks_replacement_until_a_new_join() {
+        let mut session = capture_session();
+        let screen = CaptureKind::Screen;
+        let camera = CaptureKind::Camera;
+        session.set_phase(camera, CapturePhase::Active, "camera".into());
+        session.camera.stop = Some(Arc::new(AtomicBool::new(false)));
+        let failed = async { Err(MediaError::CallEnded) };
+        session.screen.retraction = Retraction::Pending(Box::pin(failed));
+        assert!(session.stop(screen).await.is_err());
+        session.pause_transmission();
+        session.resume_transmission();
+        assert!(session.stop(screen).await.is_err());
+        session.detach_publications();
+        session.set_presentation_token(8);
+        assert!(session.stop(screen).await.is_err());
+        assert!(matches!(
+            session.current_state(screen).phase,
+            CapturePhase::Failed(_)
+        ));
+        session.joined_new_connection();
+        assert_eq!(session.current_state(screen).phase, CapturePhase::Off);
+        assert!(session.screen.stop.is_none());
+        assert_eq!(session.current_state(camera).phase, CapturePhase::Active);
+        assert!(session.camera.stop.is_some());
+        session.stop(screen).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejoin_preserves_source_failure_and_shutdown_waits_for_workers() {
+        let mut session = capture_session();
+        session.screen.retraction = Retraction::Failed;
+        session.fail(CaptureKind::Screen, "source lost".into()).await;
+        session.detach_publications();
+        session.joined_new_connection();
+        assert_eq!(
+            session.current_state(CaptureKind::Screen).phase,
+            CapturePhase::Failed("source lost".into())
         );
+        session.camera.retraction = Retraction::Failed;
+        session.camera.worker = Some(thread::spawn(|| {}));
+        session.shutdown().await.unwrap();
+        assert!(session.camera.worker.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_stale_portal_selection_cannot_restart_capture() {
+        let mut session = capture_session();
         session.screen.generation = 3;
         session.screen.stop = Some(Arc::new(AtomicBool::new(false)));
         session.set_phase(

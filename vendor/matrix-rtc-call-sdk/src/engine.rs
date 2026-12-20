@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Element-Commercial
 // Please see LICENSE in the repository root for full details.
 //
-// Morpheus modification: bounded hidden-video recovery probe from rc.7.
+// Morpheus modifications include the rc.7 hidden-video probe and local publication ownership.
 // Original retained in engine.rs.upstream; see MORPHEUS_PATCH.md.
 
 //! The call engine: one flat participant roster over N transport connections.
@@ -188,6 +188,8 @@ enum ActorMessage {
     Publish {
         options: PublishOptions,
         respond: oneshot::Sender<Result<Arc<dyn LocalTrackHandle>, TransportError>>,
+        /// Sent only when the caller actually takes the returned handle.
+        accepted: oneshot::Receiver<()>,
     },
     /// Store new constraints for one stream; the pool debounces them.
     SetConstraints {
@@ -299,6 +301,7 @@ pub(crate) struct CallAdmission {
 /// [`CallEngine::shutdown`] first for an orderly close).
 pub struct CallEngine {
     messages: mpsc::UnboundedSender<ActorMessage>,
+    ended: watch::Receiver<bool>,
     events_tx: broadcast::Sender<CallEvent>,
     /// The receiver created with the channel, handed to the first
     /// [`Self::subscribe_events`]; see there.
@@ -337,6 +340,7 @@ impl CallEngine {
         admission: Option<CallAdmission>,
     ) -> CallEngine {
         let (messages_tx, messages_rx) = mpsc::unbounded_channel();
+        let (ended_tx, ended) = watch::channel(false);
         if let Some(admission) = &admission {
             (admission.bind)(EngineHandle {
                 messages: messages_tx.clone(),
@@ -377,7 +381,7 @@ impl CallEngine {
             host_constraints: HashMap::new(),
             installed_keys: HashMap::new(),
             raised_hands: HashMap::new(),
-            ended: false,
+            ended: ended_tx,
         };
         let task = rt::spawn(actor.run(
             memberships,
@@ -390,6 +394,7 @@ impl CallEngine {
 
         CallEngine {
             messages: messages_tx,
+            ended,
             events_tx,
             first_events_rx: Mutex::new(Some(first_events_rx)),
             participants_rx,
@@ -520,17 +525,41 @@ impl CallEngine {
     /// Publish a local track on the own-focus connection (see
     /// [`PublishOptions`]); push captured frames into the returned handle.
     /// Fails while that connection is not up.
+    /// Cancelling before receipt leaves cleanup with the publisher task.
     pub async fn publish(
         &self,
         options: PublishOptions,
     ) -> Result<Arc<dyn LocalTrackHandle>, TransportError> {
+        let kind = options.kind;
+        let muted = options.muted;
         let (respond, response) = oneshot::channel();
+        let (accept, accepted) = oneshot::channel();
         self.messages
-            .send(ActorMessage::Publish { options, respond })
+            .send(ActorMessage::Publish {
+                options,
+                respond,
+                accepted,
+            })
             .map_err(|_| TransportError::Closed("the engine is gone".into()))?;
-        response
+        let track = response
             .await
-            .map_err(|_| TransportError::Closed("the engine is gone".into()))?
+            .map_err(|_| TransportError::Closed("the engine is gone".into()))??;
+        if *self.ended.borrow() {
+            return Err(TransportError::Closed("the engine has ended".into()));
+        }
+        // No suspension between requesting registration and returning the
+        // handle. A following mute or unpublish goes behind it in the mailbox.
+        self.messages
+            .send(ActorMessage::LocalPublished {
+                kind,
+                muted,
+                track: Arc::clone(&track),
+            })
+            .map_err(|_| TransportError::Closed("the engine is gone".into()))?;
+        accept
+            .send(())
+            .map_err(|_| TransportError::Closed("the engine has ended".into()))?;
+        Ok(track)
     }
 
     /// Publish with an originating-engine retraction capability.
@@ -749,7 +778,8 @@ struct Actor {
     /// and of the membership it belongs to through different channels, and a
     /// hand that arrives first must not be lost.
     raised_hands: HashMap<String, u64>,
-    ended: bool,
+    /// Wake publishers even when a caller is suspended with an unread reply.
+    ended: watch::Sender<bool>,
 }
 
 /// One of our own live publications.
@@ -953,30 +983,60 @@ impl Actor {
                     reason: report.reason,
                 });
             }
-            ActorMessage::Publish { options, respond } => {
+            ActorMessage::Publish {
+                options,
+                respond,
+                mut accepted,
+            } => {
+                if *self.ended.borrow() {
+                    let _ = respond
+                        .send(Err(TransportError::Closed("the engine has ended".into())));
+                    return;
+                }
                 // Local tracks always go to the focus we announced in our
                 // membership — that is where peers subscribe to us.
                 match self.pool.own_connection() {
                     Some(connection) => {
-                        // The publish itself is awaited off-actor so a slow SFU
-                        // does not stall every other message; the actor learns
-                        // the outcome through `LocalPublished`, which is what
-                        // puts the stream on our own roster entry. Without that
-                        // a host sees no event for its own microphone and has to
-                        // shadow the state to render itself truthfully.
-                        let kind = options.kind;
-                        let muted = options.muted;
-                        let messages = self.messages_tx.clone();
+                        let mut ended = self.ended.subscribe();
                         rt::spawn(async move {
-                            let outcome = connection.publish(options).await;
-                            if let Ok(track) = &outcome {
-                                let _ = messages.send(ActorMessage::LocalPublished {
-                                    kind,
-                                    muted,
-                                    track: Arc::clone(track),
-                                });
+                            // Any change is terminal. A dropped actor also
+                            // closes the watch without sending a final value.
+                            if respond.is_closed() || !matches!(ended.has_changed(), Ok(false)) {
+                                return;
                             }
-                            let _ = respond.send(outcome);
+                            // Once started the transport must finish, even if
+                            // the caller times out. Only its result can retract
+                            // this exact track without affecting a replacement.
+                            let track = match connection.publish(options).await {
+                                Ok(track) => track,
+                                Err(error) => {
+                                    let _ = respond.send(Err(error));
+                                    return;
+                                }
+                            };
+                            // A successful send can still sit unread when the
+                            // caller times out. Wait for actual acceptance or
+                            // the end of the call, whichever comes first.
+                            let _ = respond.send(Ok(Arc::clone(&track)));
+                            tokio::select! {
+                                result = &mut accepted => {
+                                    if result.is_ok() {
+                                        return;
+                                    }
+                                }
+                                _ = ended.changed() => {
+                                    // Preserve a completed handoff even if the
+                                    // actor has already stopped in this poll.
+                                    accepted.close();
+                                    if accepted.try_recv().is_ok() {
+                                        return;
+                                    }
+                                }
+                            }
+                            let _ = track.set_muted(true);
+                            if track.unpublish().await.is_err() {
+                                log::warn!("could not retract an unclaimed local publication");
+                            }
                         });
                     }
                     None => {
@@ -987,6 +1047,9 @@ impl Actor {
                 }
             }
             ActorMessage::LocalPublished { kind, muted, track } => {
+                if *self.ended.borrow() {
+                    return;
+                }
                 self.local_tracks
                     .insert(kind, LocalPublication { track, muted });
                 let own_member_id = self.own_member_id.clone();
@@ -1025,7 +1088,7 @@ impl Actor {
                     // Only engine-minted controls can carry an original track.
                     // Even a superseded original must be disposed; never fall
                     // back to the current same-kind publication.
-                    if self.ended {
+                    if *self.ended.borrow() {
                         let _ = respond
                             .send(Err(TransportError::Closed("the engine has ended".into())));
                         return;
@@ -1570,6 +1633,7 @@ impl Actor {
         if let Some(guard) = &self.admission {
             guard.active.store(false, Ordering::Release);
         }
+        self.ended.send_replace(true);
         messages.close();
         let mut connections = self.pool.retire(pool_inbox);
         let mut acknowledgements: Vec<_> = acknowledgement.into_iter().collect();
@@ -1592,7 +1656,6 @@ impl Actor {
                 })
             })
             .collect();
-        self.ended = true;
         self.roster.clear();
         self.local_tracks.clear();
         self.installed_keys.clear();
@@ -1616,10 +1679,9 @@ impl Actor {
     /// connections. The adopted own-focus connection is never closed by the
     /// engine (its owner closes it; at this point it is usually already gone).
     fn end(&mut self, reason: EndedReason) {
-        if self.ended {
+        if self.ended.send_replace(true) {
             return;
         }
-        self.ended = true;
         let reason = if self.admission_active() {
             reason
         } else {
@@ -1647,7 +1709,7 @@ impl Actor {
     /// Unlike a media-only shutdown, also closes the own-focus connection.
     /// Awaited, so a shutdown queued behind it finds it closed.
     async fn end_on_leave(&mut self, reason: LeaveReason) {
-        if self.ended {
+        if *self.ended.borrow() {
             return;
         }
         log::info!("call: the session ended ({:?}); ending media", reason.code);
@@ -1889,6 +1951,8 @@ mod tests {
         fail_unpublish: AtomicBool,
         next_local_track: AtomicU32,
         unpublished_tracks: StdMutex<Vec<u32>>,
+        /// Hold the next transport reply after allocating its track ID.
+        publish_gate: StdMutex<Option<Arc<tokio::sync::Notify>>>,
         /// One retained test-only gate for an in-flight original retraction.
         unpublish_gate: StdMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     }
@@ -1959,10 +2023,12 @@ mod tests {
                 options.kind,
                 options.muted,
             ));
-            Ok(Arc::new(FakeLocalTrack::new(
-                options.kind,
-                Arc::clone(&self.state),
-            )))
+            let track = FakeLocalTrack::new(options.kind, Arc::clone(&self.state));
+            let gate = self.state.publish_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            Ok(Arc::new(track))
         }
 
         async fn apply_constraints(
@@ -3914,6 +3980,77 @@ mod tests {
             .find(|p| p.is_local)
             .unwrap();
         assert!(own.streams.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_publish_retracts_only_its_track_before_or_after_reply() {
+        use std::task::{Context, Waker};
+
+        for hold_reply in [true, false] {
+            let mut fx = fixture();
+            fx.memberships
+                .send(vec![member("own", "@own:example.org")])
+                .unwrap();
+            let _ = next_event(&mut fx.events).await;
+            let _connection = adopt(&fx);
+            let gate = Arc::new(tokio::sync::Notify::new());
+            if hold_reply {
+                *fx.state.publish_gate.lock().unwrap() = Some(gate.clone());
+            }
+            let screen = PublishOptions::screen_share(VideoSourceConfig {
+                width: 640,
+                height: 480,
+            });
+            // Poll exactly once. Without the gate the fake sends its reply in
+            // the same poll that allocates the ID on this single-thread runtime.
+            let mut first = Box::pin(fx.engine.publish_controlled(screen.clone()));
+            assert!(
+                first
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            wait_until(|| fx.state.next_local_track.load(Ordering::SeqCst) == 1).await;
+            drop(first);
+            settle(&fx.engine).await;
+            assert!(fx.engine.participants()[0].streams.is_empty());
+
+            let _current = fx.engine.publish(screen).await.unwrap();
+            gate.notify_one();
+            wait_until(|| !fx.state.unpublished_tracks.lock().unwrap().is_empty()).await;
+            assert_eq!(*fx.state.unpublished_tracks.lock().unwrap(), vec![0]);
+            assert_eq!(
+                *fx.state.local_mutes.lock().unwrap(),
+                vec![(MediaStreamKind::ScreenShare, true)]
+            );
+            // A late result must never replace the current kind-based control.
+            fx.engine
+                .unpublish(MediaStreamKind::ScreenShare)
+                .await
+                .unwrap();
+            assert_eq!(*fx.state.unpublished_tracks.lock().unwrap(), vec![0, 1]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leave_retracts_an_unread_publish_without_waiting_for_its_caller() {
+        use std::task::{Context, Waker};
+
+        let fx = fixture();
+        let _connection = adopt(&fx);
+        let mut pending = Box::pin(fx.engine.publish(PublishOptions::microphone()));
+        assert!(
+            pending
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        wait_until(|| fx.state.next_local_track.load(Ordering::SeqCst) == 1).await;
+        fx.ended
+            .send_replace(Some(LeaveReason::new(LeaveCode::SlotClosed)));
+        wait_until(|| !fx.state.unpublished_tracks.lock().unwrap().is_empty()).await;
+        assert_eq!(*fx.state.unpublished_tracks.lock().unwrap(), vec![0]);
+        assert!(matches!(pending.await, Err(TransportError::Closed(_))));
     }
 
     #[tokio::test]

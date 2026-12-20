@@ -206,3 +206,18 @@ closed engines refuse this control, and Morpheus retains its call-lease fence.
 The existing kind-based API, dependency versions and security policy are unchanged.
 This fixes separate bookkeeping, not a proven cause of the AppImage restart-label
 timeout. Existing actor tests cover exact original disposal and replacement races.
+
+## Cancelled local publication
+
+The existing publisher task retains the transport handle until the caller
+receives the reply, queues roster registration and confirms ownership without
+another suspension. Cancelling while the transport is busy or its reply is
+unread leaves that task responsible for muting and retracting the original
+handle. Call termination also wakes a publisher waiting for acceptance. The
+task preserves any completed handoff and never retracts by stream kind.
+
+Focused fake transport cases cover both cancellation windows, same-kind
+replacement and a slot closing with an unread reply. Retraction still depends
+on the transport completing and the server accepting cleanup. This change
+adds no dependency, public API, retry or new task. Hosted verification remains
+required. The Linux capture abort has no established link to this issue.

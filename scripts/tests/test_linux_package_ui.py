@@ -475,6 +475,39 @@ class BoundedDiagnosticTests(unittest.TestCase):
         self.assertEqual(driver.diagnostics.value["failure"], "selector_ambiguous")
         self.assertEqual(driver.diagnostics.value["selector_matches"], 2)
 
+    def test_menu_dismissal_requires_complete_absence_after_duplicate_and_single_labels(self):
+        driver = self.driver()
+        caption, button = Mock(), Mock()
+        caption.name = button.name = "Manage accounts"
+        passes = iter([([caption, button], False), ([caption], False), ([], True), ([], False)])
+
+        def nodes():
+            visible, driver.pass_incomplete = next(passes)
+            yield from visible
+
+        driver.nodes = nodes
+        driver.key = Mock()
+        with patch.object(smoke, "process_status", return_value=None), patch.object(ui.time, "sleep") as sleep:
+            ui.wait_until_absent(driver, "Manage accounts")
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(driver.diagnostics.value["incomplete_passes"], 1)
+        self.assertEqual(driver.diagnostics.value["selector_matches"], 0)
+        driver.key.assert_not_called()
+
+    def test_menu_dismissal_never_accepts_lingering_duplicates_or_unrelated_errors(self):
+        driver = self.driver()
+        driver.find = Mock(side_effect=ui.DiagnosticFailure("selector_ambiguous"))
+        with patch.object(smoke, "process_status", return_value=None), \
+                patch.object(ui.time, "monotonic", side_effect=[0.0, 0.0, 100.0]), \
+                patch.object(ui.time, "sleep"):
+            with self.assertRaises(ui.DiagnosticFailure) as error:
+                ui.wait_until_absent(driver, "Manage accounts")
+        self.assertEqual(error.exception.code, "wait_timeout")
+        driver.find.side_effect = ui.DiagnosticFailure("tree_bound")
+        with patch.object(smoke, "process_status", return_value=None), self.assertRaises(ui.DiagnosticFailure) as error:
+            ui.wait_until_absent(driver, "Manage accounts")
+        self.assertEqual(error.exception.code, "tree_bound")
+
     def test_role_selector_distinguishes_menu_button_from_same_name_caption(self):
         driver = self.driver()
         caption, button = Mock(), Mock()
