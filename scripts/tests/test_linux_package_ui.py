@@ -2,6 +2,8 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -170,6 +172,30 @@ class PackageKeyboardMockTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 ui.acceptance(Path("/synthetic/app"), {})
         launch.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux descriptor handling")
+    def test_xvfb_merged_stream_excludes_native_output_and_preserves_failure(self):
+        # Emulate xvfb-run's 2>&1 in a child so the test runner keeps its fds.
+        program = """
+import os
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+from scripts import linux_package_ui as ui
+
+def noisy_failure(*args):
+    for fd in (1, 2):
+        os.write(fd, b"private warning" * 5000)
+    raise RuntimeError("private failure")
+
+ui.acceptance = noisy_failure
+raise SystemExit(ui.run_driver())
+"""
+        result = subprocess.run([sys.executable, "-I", "-c", program, str(Path(ui.__file__).resolve().parents[1]),
+                                 "/synthetic/app"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(b"private", result.stdout)
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        self.assertEqual(smoke.keyboard_report(result.stdout)["status"], "failed")
 
     def test_main_publishes_fixed_phase_not_exception_details(self):
         captured = io.StringIO()
