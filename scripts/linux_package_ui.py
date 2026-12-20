@@ -242,7 +242,7 @@ class AccessibleUI:
                 self.pass_incomplete = True
                 continue
 
-    def find(self, label, *, prefix=False):
+    def find(self, label, *, prefix=False, role=None):
         matches = []
         self.diagnostics.value["selector_matches"] = 0
         for node in self.nodes():
@@ -250,6 +250,9 @@ class AccessibleUI:
                 self.diagnostics.operation("node_name")
                 value = node.name or ""
                 matched = value.startswith(label) if prefix else value == label
+                if matched and role is not None:
+                    self.diagnostics.operation("node_role")
+                    matched = node.getRole() == role
                 self.diagnostics.value["traversed_node_matched"] = matched
                 if matched:
                     matches.append(node)
@@ -273,22 +276,24 @@ class AccessibleUI:
                 value = predicate()
                 if value:
                     return value
+            except IncompleteTraversal:
+                self.diagnostics.operation("incomplete_tree")
             except (LookupError, self.transient_error):
                 pass
             time.sleep(0.1)
         raise DiagnosticFailure("wait_timeout")
 
-    def wait(self, label, *, prefix=False):
-        return self.wait_for(lambda: self.find(label, prefix=prefix))
+    def wait(self, label, *, prefix=False, role=None):
+        return self.wait_for(lambda: self.find(label, prefix=prefix, role=role))
 
-    def focused_name(self):
+    def focused_control(self):
         self.diagnostics.value["focus_kind"] = "unavailable"
         self.diagnostics.value["focused_nodes"] = 0
         found = []
         for node in self.nodes():
             try:
                 if node.getState().contains(self.api.STATE_FOCUSED):
-                    found.append(node.name or "")
+                    found.append((node, node.name or ""))
             except self.transient_error:
                 self.pass_incomplete = True
                 continue
@@ -302,8 +307,12 @@ class AccessibleUI:
             self.diagnostics.count("incomplete_passes")
             raise IncompleteTraversal()
         self.diagnostics.value["focused_nodes"] = len(found)
-        self.diagnostics.value["focus_kind"] = focus_kind(found[0] if found else None)
+        self.diagnostics.value["focus_kind"] = focus_kind(found[0][1] if found else None)
         return found[0] if found else None
+
+    def focused_name(self):
+        focused = self.focused_control()
+        return focused[1] if focused else None
 
     def expect_focus(self, name, *, prefix=False):
         return self.wait_for(lambda: (focused := self.focused_name()) is not None
@@ -353,20 +362,27 @@ class AccessibleUI:
         goes through the owned-window and foreground checks in key().
         """
         require_ui(type(limit) is int and 1 <= limit <= 160, "tree_bound")
+        # Keep the AT-SPI proxy alive across Tab. Adjacent controls may have
+        # identical names, and a name change alone cannot prove movement.
+        def moved():
+            current = self.focused_control()
+            if current is not None and current[0] != previous:
+                return current
+            self.diagnostics.operation("focus_unchanged" if current else "focus_absent")
+
+        focused = self.wait_for(self.focused_control)
         for attempts in range(limit + 1):
-            previous = self.focused_name()
-            if previous == label:
-                # Preserve unique-selector proof, including the complete-pass
-                # guard, before the caller can activate this focused action.
-                self.wait(label)
+            previous, name = focused
+            if name == label:
+                self.diagnostics.step("appearance_target")
+                # Require a complete unique match for the same focused node.
+                require_ui(self.wait(label) == previous, "focus_changed")
                 return
-            if attempts == limit:
-                break
-            require_ui(previous is not None, "lookup_error")
+            require_ui(attempts < limit, "tab_limit")
             self.key("Tab")
-            self.wait_for(lambda: (current := self.focused_name()) is not None
-                          and current != previous)
-        raise DiagnosticFailure("wait_timeout")
+            # Reuse the complete post-key observation. Never send another
+            # key to recover from a missed or incomplete traversal.
+            focused = self.wait_for(moved)
 
 
 def inspect_sign_in(ui, report, diagnostics):
@@ -416,7 +432,8 @@ def menu_keyboard(ui, diagnostics=None):
     checkpoint("menu_return_focus")
     ui.expect_focus("Switch to ", prefix=True)
     checkpoint("menu_return_visible")
-    ui.wait("Manage accounts")
+    # Select the action, not its separate same-name static caption.
+    ui.wait("Manage accounts", role=ui.api.ROLE_PUSH_BUTTON)
     checkpoint("menu_escape")
     ui.key("Escape")
     checkpoint("menu_escape_hidden")
@@ -467,8 +484,11 @@ def appearance_keyboard(ui, config, diagnostics=None):
     checkpoint("appearance")
     ui.focus("Open settings")
     ui.key("Return")
-    checkpoint("appearance_reach_scale")
+    checkpoint("appearance_mount")
     ui.wait("Appearance")
+    checkpoint("appearance_trigger")
+    ui.expect_focus("Open settings")
+    checkpoint("appearance_reach_scale")
     ui.tab_to("Increase font scale")
     checkpoint("appearance_initial_scale")
     ui.wait("110% · text throughout the app")
