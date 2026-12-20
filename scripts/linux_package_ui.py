@@ -460,15 +460,23 @@ def menu_keyboard(ui, diagnostics=None):
     ui.expect_focus("Switch to ", prefix=True)
     # All transitions to Manage accounts must stay among menu choices. Avoid
     # clicking/focusing that target directly, which would hide broken tab order.
+    def menu_choice(previous=None):
+        name = ui.focused_name()
+        if name is None or name == previous:
+            return None
+        smoke.require(name.startswith("Switch to ") or name in {"Add another Matrix account", "Manage accounts"},
+                      "Account menu tab order escaped")
+        return name
+
+    checkpoint("menu_tab_manage")
+    focused = ui.wait_for(menu_choice)
     for _ in range(16):
-        checkpoint("menu_tab_manage")
-        focused = ui.focused_name()
         if focused == "Manage accounts":
             break
-        smoke.require(focused is not None and (focused.startswith("Switch to ")
-                      or focused == "Add another Matrix account"), "Account menu tab order escaped")
         ui.key("Tab")
-        ui.wait_for(lambda: ui.focused_name() != focused)
+        # A transient gap in focus is not a completed Tab. Use the first
+        # complete observation without re-reading a potentially changing tree.
+        focused = ui.wait_for(lambda previous=focused: menu_choice(previous))
     else:
         raise RuntimeError("Account menu target was not keyboard reachable")
     checkpoint("menu_manage_activate")
