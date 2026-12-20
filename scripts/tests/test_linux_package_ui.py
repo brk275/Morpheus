@@ -123,7 +123,8 @@ class PackageKeyboardMockTests(unittest.TestCase):
                 smoke.keyboard_report(raw)
 
     def test_appearance_checkpoints_are_closed_failure_facts_not_success(self):
-        for step in ("appearance_reach_scale", "appearance_initial_scale", "appearance_saved_scale",
+        for step in ("appearance_mount", "appearance_trigger", "appearance_reach_scale", "appearance_target",
+                     "appearance_initial_scale", "appearance_saved_scale",
                      "appearance_invalid_notice", "appearance_invalid_retained", "appearance_restored"):
             value = report(status="failed", phase="appearance_config", appearance_config=False,
                            normal_window_close=False, diagnostic=diagnostic(step=step, failure="wait_timeout"))
@@ -172,6 +173,7 @@ class KeyboardFlowMockTests(unittest.TestCase):
             modal = False
             menu = False
             keys = []
+            api = Mock(ROLE_PUSH_BUTTON=43)
 
             def focus(self, name, **_):
                 self.focus_name = name
@@ -187,7 +189,7 @@ class KeyboardFlowMockTests(unittest.TestCase):
                 present = self.modal if name == "Manage saved Matrix accounts" else self.menu
                 return True if present else None
 
-            def wait(self, name):
+            def wait(self, name, **_):
                 if not self.find(name):
                     raise RuntimeError("missing region")
 
@@ -214,6 +216,18 @@ class KeyboardFlowMockTests(unittest.TestCase):
     def test_menu_is_opened_dismissed_and_reached_by_actual_keys(self):
         driver = self.fake_menu()
         ui.menu_keyboard(driver)
+        self.assertEqual(driver.keys, ["Return", "Escape", "space", "Tab", "Return", "Tab", "shift+Tab", "Escape"])
+
+    def test_menu_presence_selects_button_but_escape_still_requires_all_names_absent(self):
+        driver = self.fake_menu()
+        driver.wait = Mock(wraps=driver.wait)
+        driver.find = Mock(wraps=driver.find)
+        ui.menu_keyboard(driver)
+        self.assertEqual(driver.wait.call_args_list[0], call("Manage accounts", role=43))
+        # The hidden check still queries every owned same-name node, including
+        # the caption, rather than accepting a lingering static label.
+        self.assertEqual(driver.find.call_args_list[:2],
+                         [call("Manage accounts"), call("Manage accounts")])
         self.assertEqual(driver.keys, ["Return", "Escape", "space", "Tab", "Return", "Tab", "shift+Tab", "Escape"])
 
     def test_menu_diagnostics_preserve_the_exact_keyboard_sequence(self):
@@ -283,21 +297,29 @@ class KeyboardFlowMockTests(unittest.TestCase):
                 ui.appearance_keyboard(driver, config)
             self.assertEqual(config.read_bytes(), valid)
 
-    def navigation_driver(self, names):
+    def navigation_driver(self, names, nodes=None):
+        nodes = nodes or [object() for _ in names]
         class Navigation:
             index = 0
             keys = []
-            def focused_name(self):
-                return names[min(self.index, len(names) - 1)]
+            diagnostics = ui.Diagnostics({})
+            def focused_control(self):
+                position = min(self.index, len(names) - 1)
+                if names[position] is not None:
+                    return nodes[position], names[position]
             def key(self, key):
                 self.keys.append(key)
                 self.index += 1
             def wait_for(self, predicate):
-                if not predicate():
+                result = predicate()
+                if not result:
                     raise ui.DiagnosticFailure("wait_timeout")
+                return result
             def wait(self, label):
-                if self.focused_name() != label:
+                node, name = self.focused_control()
+                if name != label:
                     raise RuntimeError("offscreen selector queried before focus")
+                return node
         return Navigation()
 
     def test_tab_reveals_target_before_querying_offscreen_selector(self):
@@ -305,10 +327,47 @@ class KeyboardFlowMockTests(unittest.TestCase):
         ui.AccessibleUI.tab_to(driver, "Increase font scale", limit=2)
         self.assertEqual(driver.keys, ["Tab", "Tab"])
 
+    def test_tab_distinguishes_identically_named_controls_and_rejects_renames(self):
+        target = "Increase font scale"
+        driver = self.navigation_driver(["same", "same", target])
+        ui.AccessibleUI.tab_to(driver, target, limit=2)
+        self.assertEqual(driver.keys, ["Tab", "Tab"])
+        self.assertEqual(driver.diagnostics.value["step"], "appearance_target")
+        node = object()
+        driver = self.navigation_driver(["same", target], [node, node])
+        with self.assertRaises(ui.DiagnosticFailure) as error:
+            ui.AccessibleUI.tab_to(driver, target)
+        self.assertEqual(error.exception.code, "wait_timeout")
+        self.assertEqual(driver.diagnostics.value["operation"], "focus_unchanged")
+        self.assertEqual(driver.keys, ["Tab"])
+
+    def test_tab_rejects_target_replaced_before_unique_lookup(self):
+        driver = self.navigation_driver(["Increase font scale"])
+        driver.wait = Mock(return_value=object())
+        with self.assertRaises(ui.DiagnosticFailure) as error:
+            ui.AccessibleUI.tab_to(driver, "Increase font scale")
+        self.assertEqual(error.exception.code, "focus_changed")
+        self.assertEqual(driver.keys, [])
+
+    def test_tab_retries_incomplete_observations_without_repeating_input(self):
+        driver = fake_driver()
+        driver.key = Mock()
+        target, node = "Increase font scale", object()
+        driver.focused_control = Mock(side_effect=[
+            ui.IncompleteTraversal(), (object(), "Open settings"),
+            ui.IncompleteTraversal(), (node, target),
+        ])
+        driver.wait = Mock(return_value=node)
+        with patch.object(smoke, "process_status", return_value=None), patch.object(ui.time, "sleep"):
+            driver.tab_to(target, limit=1)
+        driver.key.assert_called_once_with("Tab")
+        driver.wait.assert_called_once_with(target)
+
     def test_tab_budget_never_activates_an_unrelated_control(self):
         driver = self.navigation_driver(["Open settings", "first", "second", "third"])
-        with self.assertRaises(ui.DiagnosticFailure):
+        with self.assertRaises(ui.DiagnosticFailure) as error:
             ui.AccessibleUI.tab_to(driver, "Increase font scale", limit=2)
+        self.assertEqual(error.exception.code, "tab_limit")
         self.assertEqual(driver.keys, ["Tab", "Tab"])
 
     def test_tab_target_still_requires_unambiguous_complete_selector(self):
@@ -353,10 +412,11 @@ class KeyboardFlowMockTests(unittest.TestCase):
             ui.appearance_keyboard(driver, config, diagnostics)
             driver.focus.assert_called_once_with("Open settings")
             driver.tab_to.assert_called_once_with("Increase font scale")
-            driver.expect_focus.assert_called_once_with("Increase font scale")
+            self.assertEqual(driver.expect_focus.call_args_list, [call("Open settings"), call("Increase font scale")])
             self.assertEqual(driver.key.call_args_list, [call("Return"), call("space")])
             self.assertEqual([c.args[0] for c in diagnostics.step.call_args_list], [
-                "appearance", "appearance_reach_scale", "appearance_initial_scale", "appearance_saved_scale",
+                "appearance", "appearance_mount", "appearance_trigger", "appearance_reach_scale",
+                "appearance_initial_scale", "appearance_saved_scale",
                 "appearance_invalid_notice", "appearance_invalid_retained", "appearance_restored",
             ])
             self.assertEqual(config.read_text(), "[appearance]\nscale_percent = 120\n")
@@ -414,6 +474,127 @@ class BoundedDiagnosticTests(unittest.TestCase):
         driver.diagnostics.failed(error.exception)
         self.assertEqual(driver.diagnostics.value["failure"], "selector_ambiguous")
         self.assertEqual(driver.diagnostics.value["selector_matches"], 2)
+
+    def test_menu_dismissal_requires_complete_absence_after_duplicate_and_single_labels(self):
+        driver = self.driver()
+        caption, button = Mock(), Mock()
+        caption.name = button.name = "Manage accounts"
+        passes = iter([([caption, button], False), ([caption], False), ([], True), ([], False)])
+
+        def nodes():
+            visible, driver.pass_incomplete = next(passes)
+            yield from visible
+
+        driver.nodes = nodes
+        driver.key = Mock()
+        with patch.object(smoke, "process_status", return_value=None), patch.object(ui.time, "sleep") as sleep:
+            ui.wait_until_absent(driver, "Manage accounts")
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(driver.diagnostics.value["incomplete_passes"], 1)
+        self.assertEqual(driver.diagnostics.value["selector_matches"], 0)
+        driver.key.assert_not_called()
+
+    def test_menu_dismissal_never_accepts_lingering_duplicates_or_unrelated_errors(self):
+        driver = self.driver()
+        driver.find = Mock(side_effect=ui.DiagnosticFailure("selector_ambiguous"))
+        with patch.object(smoke, "process_status", return_value=None), \
+                patch.object(ui.time, "monotonic", side_effect=[0.0, 0.0, 100.0]), \
+                patch.object(ui.time, "sleep"):
+            with self.assertRaises(ui.DiagnosticFailure) as error:
+                ui.wait_until_absent(driver, "Manage accounts")
+        self.assertEqual(error.exception.code, "wait_timeout")
+        driver.find.side_effect = ui.DiagnosticFailure("tree_bound")
+        with patch.object(smoke, "process_status", return_value=None), self.assertRaises(ui.DiagnosticFailure) as error:
+            ui.wait_until_absent(driver, "Manage accounts")
+        self.assertEqual(error.exception.code, "tree_bound")
+
+    def test_role_selector_distinguishes_menu_button_from_same_name_caption(self):
+        driver = self.driver()
+        caption, button = Mock(), Mock()
+        caption.name = button.name = "Manage accounts"
+        caption.getRole.return_value, button.getRole.return_value = 29, 43
+        driver.nodes = lambda: iter([caption, button])
+        self.assertIs(driver.find("Manage accounts", role=43), button)
+        self.assertEqual(driver.diagnostics.value["selector_matches"], 1)
+        caption.getRole.assert_called_once_with()
+        button.getRole.assert_called_once_with()
+        # An unqualified query still refuses these same two distinct nodes.
+        with self.assertRaises(ui.DiagnosticFailure) as error:
+            driver.find("Manage accounts")
+        self.assertEqual(error.exception.code, "selector_ambiguous")
+
+    def test_role_selector_refuses_two_buttons_even_when_pass_is_incomplete(self):
+        driver = self.driver()
+        nodes = [Mock(), Mock(), Mock()]
+        for node, role in zip(nodes, [43, 29, 43]):
+            node.name = "Manage accounts"
+            node.getRole.return_value = role
+
+        def incomplete():
+            driver.pass_incomplete = True
+            yield from nodes
+
+        driver.nodes = incomplete
+        with self.assertRaises(ui.DiagnosticFailure) as error:
+            driver.find("Manage accounts", role=43)
+        self.assertEqual(error.exception.code, "selector_ambiguous")
+        self.assertEqual(driver.diagnostics.value["selector_matches"], 2)
+        self.assertTrue(all(node.getRole.call_count == 1 for node in nodes))
+
+    def test_transient_role_lookup_prevents_partial_match_until_complete_retry(self):
+        driver = self.driver()
+        button, unread = Mock(), Mock()
+        button.name = unread.name = "Manage accounts"
+        button.getRole.return_value = 43
+        unread.getRole.side_effect = [driver.transient_error("PRIVATE_NODE"), 29]
+        driver.key = Mock()
+
+        def nodes():
+            driver.pass_incomplete = False
+            yield button
+            yield unread
+
+        driver.nodes = nodes
+        with self.assertRaises(ui.IncompleteTraversal):
+            driver.find("Manage accounts", role=43)
+        self.assertEqual(driver.diagnostics.value["selector_matches"], 1)
+        self.assertEqual(driver.diagnostics.value["incomplete_passes"], 1)
+        with patch.object(smoke, "process_status", return_value=None):
+            self.assertIs(driver.wait("Manage accounts", role=43), button)
+        driver.key.assert_not_called()
+        self.assertNotIn("PRIVATE", json.dumps(driver.diagnostics.value))
+
+    def test_caption_alone_never_becomes_button_evidence_before_existing_deadline(self):
+        driver = self.driver()
+        caption = Mock()
+        caption.name = "Manage accounts"
+        caption.getRole.return_value = 29
+        driver.nodes = lambda: iter([caption])
+        driver.key = Mock()
+        self.assertIsNone(driver.find("Manage accounts", role=43))
+        with patch.object(smoke, "process_status", return_value=None), \
+                patch.object(ui.time, "monotonic", side_effect=[0.0, 0.0, 100.0]), \
+                patch.object(ui.time, "sleep") as sleep:
+            with self.assertRaises(ui.DiagnosticFailure) as error:
+                driver.wait("Manage accounts", role=43)
+        self.assertEqual(error.exception.code, "wait_timeout")
+        self.assertEqual(driver.diagnostics.value["selector_matches"], 0)
+        sleep.assert_called_once_with(0.1)
+        driver.key.assert_not_called()
+
+    def test_unexpected_role_error_is_closed_and_never_reflects_private_node(self):
+        driver = self.driver()
+        node = Mock()
+        node.name = "Manage accounts"
+        node.getRole.side_effect = TypeError("PRIVATE_NODE_VALUE")
+        driver.nodes = lambda: iter([node])
+        with self.assertRaises(TypeError) as error:
+            driver.find("Manage accounts", role=43)
+        driver.diagnostics.failed(error.exception)
+        self.assertEqual(driver.diagnostics.value["operation"], "node_role")
+        self.assertEqual(driver.diagnostics.value["failure"], "type_error")
+        self.assertEqual(driver.diagnostics.value["selector_matches"], 0)
+        self.assertNotIn("PRIVATE", json.dumps(driver.diagnostics.value))
 
     def test_pid_api_error_is_distinguished_from_missing_owned_tree(self):
         class MissingPid:
