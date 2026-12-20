@@ -2,6 +2,8 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -110,6 +112,22 @@ class PackageKeyboardMockTests(unittest.TestCase):
             smoke.linux_appimage_launch(executable)
         self.assertEqual(events, [((executable,), {}), "deps", ((executable,), {"keyboard": True})])
 
+    def test_linux_keyboard_keeps_native_warnings_out_of_the_report(self):
+        for code in (0, 1):
+            def launch(_command, *, stdout, stderr, timeout):
+                self.assertEqual(stderr, smoke.subprocess.DEVNULL)
+                self.assertEqual(timeout, 240)
+                stdout.write(json.dumps(report()).encode())
+                return Mock(returncode=code)
+
+            output = io.StringIO()
+            with self.subTest(code=code), patch.object(smoke.subprocess, "run", side_effect=launch), \
+                    contextlib.redirect_stdout(output):
+                expected = self.assertRaisesRegex(RuntimeError, "Installed keyboard acceptance failed") if code else contextlib.nullcontext()
+                with expected:
+                    smoke.linux_display_launch(Path("/synthetic/app"), keyboard=True)
+                self.assertEqual(json.loads(output.getvalue()), report())
+
     def test_driver_output_is_allowlisted_and_cannot_claim_incomplete_success(self):
         raw = b"private native library error\n" + json.dumps(report()).encode()
         self.assertEqual(smoke.keyboard_report(raw), report())
@@ -155,6 +173,30 @@ class PackageKeyboardMockTests(unittest.TestCase):
                 ui.acceptance(Path("/synthetic/app"), {})
         launch.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux descriptor handling")
+    def test_xvfb_merged_stream_excludes_native_output_and_preserves_failure(self):
+        # Emulate xvfb-run's 2>&1 in a child so the test runner keeps its fds.
+        program = """
+import os
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+from scripts import linux_package_ui as ui
+
+def noisy_failure(*args):
+    for fd in (1, 2):
+        os.write(fd, b"private warning" * 5000)
+    raise RuntimeError("private failure")
+
+ui.acceptance = noisy_failure
+raise SystemExit(ui.run_driver())
+"""
+        result = subprocess.run([sys.executable, "-I", "-c", program, str(Path(ui.__file__).resolve().parents[1]),
+                                 "/synthetic/app"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(b"private", result.stdout)
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        self.assertEqual(smoke.keyboard_report(result.stdout)["status"], "failed")
+
     def test_main_publishes_fixed_phase_not_exception_details(self):
         captured = io.StringIO()
         with patch.object(ui.sys, "argv", ["driver", "/synthetic/app"]), \
@@ -194,8 +236,10 @@ class KeyboardFlowMockTests(unittest.TestCase):
                     raise RuntimeError("missing region")
 
             def wait_for(self, predicate, **_):
-                if not predicate():
+                value = predicate()
+                if not value:
                     raise RuntimeError("state did not arrive")
+                return value
 
             def key(self, key):
                 self.keys.append(key)
@@ -217,6 +261,25 @@ class KeyboardFlowMockTests(unittest.TestCase):
         driver = self.fake_menu()
         ui.menu_keyboard(driver)
         self.assertEqual(driver.keys, ["Return", "Escape", "space", "Tab", "Return", "Tab", "shift+Tab", "Escape"])
+
+    def test_menu_tab_waits_for_complete_focus_without_an_extra_key(self):
+        driver = self.fake_menu()
+        driver.process, driver.transient_error = Mock(), OSError
+        driver.diagnostics = ui.Diagnostics({})
+        driver.wait_for = ui.AccessibleUI.wait_for.__get__(driver)
+        driver.focused_name = Mock(side_effect=[ui.IncompleteTraversal(), "Switch to fixture",
+                                                None, "Switch to fixture", ui.IncompleteTraversal(), "Manage accounts"])
+        with patch.object(smoke, "process_status", return_value=None), patch.object(ui.time, "sleep"):
+            ui.menu_keyboard(driver)
+        self.assertEqual(driver.focused_name.call_count, 6)
+        self.assertEqual(driver.keys, ["Return", "Escape", "space", "Tab", "Return", "Tab", "shift+Tab", "Escape"])
+
+    def test_menu_tab_rejects_focus_outside_choices_before_activation(self):
+        driver = self.fake_menu()
+        driver.focused_name = Mock(side_effect=["Switch to fixture", "Unrelated"])
+        with self.assertRaisesRegex(RuntimeError, "Account menu tab order escaped"):
+            ui.menu_keyboard(driver)
+        self.assertEqual(driver.keys, ["Return", "Escape", "space", "Tab"])
 
     def test_menu_presence_selects_button_but_escape_still_requires_all_names_absent(self):
         driver = self.fake_menu()
