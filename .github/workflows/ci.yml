@@ -162,8 +162,9 @@ jobs:
     concurrency:
       group: native-${{ github.sha }}-${{ matrix.os }}
       cancel-in-progress: false
-    # Linux and Intel cold native graphs need compile room; test deadlines stay fixed.
-    timeout-minutes: ${{ (matrix.os == 'macos-15-intel' || matrix.os == 'ubuntu-24.04') && 150 || 90 }}
+    # A cold Intel build reached the fourth SDK compilation at minute 149.
+    # Allow compilation to finish without extending individual test deadlines.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 210 || matrix.os == 'ubuntu-24.04' && 150 || 90 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.native_matrix) }}
