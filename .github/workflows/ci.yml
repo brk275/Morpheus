@@ -541,6 +541,7 @@ jobs:
             pool::tests::parked_media_is_not_restored_after_its_track_or_connection_retires
             pool::tests::retired_generation_events_cannot_refill_parked_media
             pool::tests::replacing_the_adopted_connection_discards_its_parked_handles
+            pool::tests::an_old_publication_removal_cannot_remove_the_replacement_handle
             pool::tests::an_old_connection_removal_cannot_remove_the_replacement_handle
             pool::tests::an_active_old_incarnation_cannot_be_parked_after_same_key_adoption
             pool::tests::an_active_idle_retired_focus_cannot_be_parked_after_a_lapse
