@@ -328,13 +328,14 @@ class AppImageAcceptanceTests(unittest.TestCase):
     def test_status_text_remains_unique_and_incomplete_observations_are_not_accepted(self):
         ui = self.native_ui()
         label = target.STATUS_PREFIX + target.STAGED
-        status = self.ui_node("")
-        status.queryText.return_value.getText.return_value = label
+        status = self.ui_node(label)
         other = self.ui_node("irrelevant")
+        other.queryText.return_value.getText.return_value = label
         app = self.ui_node("app", children=[status, other])
         ui.api.Registry.getDesktop.return_value = self.ui_node("", children=[app])
         with mock.patch.object(ui, "owned_pid", return_value=11):
             self.assertEqual(ui.find(label), (status, 11))
+            other.queryText.assert_not_called()
             other.clearCache.side_effect = LookupError
             self.assertIsNone(ui.find(label))
             app.children = [status, self.ui_node(label)]
@@ -366,17 +367,23 @@ class AppImageAcceptanceTests(unittest.TestCase):
         old, fresh, settings, check = [self.ui_node("", button=True) for _ in range(4)]
         heading = self.ui_node("Appearance")
         heading.queryComponent.return_value.getExtents.return_value = (400, 200, 200, 40)
-        with mock.patch.object(ui, "find", side_effect=[(old, 10), (fresh, 11), (settings, 11), (heading, 11), (check, 11)]) as find, \
+        switcher = self.ui_node(target.ROOM_SWITCHER, button=True)
+        observations = [(old, 10), (fresh, 11), None, (switcher, 11), (settings, 11),
+                        (heading, 11), (check, 11)]
+        with mock.patch.object(ui, "find", side_effect=observations) as find, \
                 mock.patch.object(target.time, "sleep"):
             self.assertEqual(ui.settings(previous_pid=10), 11)
             self.assertEqual(ui.previous_pid, 10)
         self.assertEqual(find.call_args_list, [
             mock.call("Open interactive preview without signing in", True),
             mock.call("Open interactive preview without signing in", True),
-            mock.call("Open settings", True), mock.call("Appearance", None),
+            mock.call(target.ROOM_SWITCHER, True), mock.call(target.ROOM_SWITCHER, True),
+            mock.call("Open settings", True),
+            mock.call("Appearance", None),
             mock.call("Check for updates", True)])
         ui.api.Registry.generateMouseEvent.assert_called_with(500, 220, "b5c")
         old.queryAction.assert_not_called()
+        switcher.queryAction.assert_not_called()
         fresh.queryAction.return_value.doAction.assert_called_once_with(0)
         settings.queryAction.return_value.doAction.assert_called_once_with(0)
         check.queryAction.assert_not_called()
@@ -392,11 +399,11 @@ class AppImageAcceptanceTests(unittest.TestCase):
 
     def test_mixed_process_evidence_is_rejected_before_unrelated_action_or_status(self):
         for previous, first in ((None, 10), (10, 11)):
-            for changed_step in range(1, 6):
+            for changed_step in range(1, 7):
                 with self.subTest(previous=previous, changed_step=changed_step):
                     ui = self.native_ui()
-                    nodes = [self.ui_node("", button=True) for _ in range(6)]
-                    nodes[2].queryComponent.return_value.getExtents.return_value = (400, 200, 200, 40)
+                    nodes = [self.ui_node("", button=True) for _ in range(7)]
+                    nodes[3].queryComponent.return_value.getExtents.return_value = (400, 200, 200, 40)
                     observations = [(node, 12 if i == changed_step else first) for i, node in enumerate(nodes)]
                     with mock.patch.object(ui, "find", side_effect=observations), mock.patch.object(target.time, "sleep"), self.assertRaises(target.QAError) as failure:
                         ui.settings(previous_pid=previous)

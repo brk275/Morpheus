@@ -48,7 +48,7 @@ DOWNLOAD_FAILED = "The update could not be downloaded and verified."
 IDLE = "Check for a signed application update."
 FOOTER = b"\nMORPHEUS-APPIMAGE-METADATA-V1\n"
 MAX_IMAGE = 512 * 1024 * 1024
-FAILURES = frozenset(("update_disabled", "acceptance", "command_failed", "command_deadline", "ui_deadline", "ui_action",
+FAILURES = frozenset(("ui_incomplete", "update_disabled", "acceptance", "command_failed", "command_deadline", "ui_deadline", "ui_action",
                       "log_scan", "cohort_mismatch", "artifact_identity", "case_evidence"))
 OPERATIONS = frozenset(("command", "source_revision", "source_export", "signer_version", "key_generation",
                         "signing", "openssl", "certificate_install", "certificate_refresh", "certificate_remove",
@@ -101,7 +101,9 @@ BUILD_COMMANDS = frozenset((
 ))
 FAILURES |= BUILD_REASONS
 OPERATIONS |= BUILD_COMMANDS
+ROOM_SWITCHER = "Switch between rooms in the current Home or Space"
 SELECTORS = {
+    ROOM_SWITCHER: "preview_ready",
     "Open interactive preview without signing in": "preview", "Open settings": "settings",
     "Appearance": "appearance",
     "Check for updates": "check", "Download update": "download", "Discard update": "discard",
@@ -531,6 +533,7 @@ class NativeUI:
         self.nonce = nonce.encode()
         self.bound_pid = None
         self.previous_pid = None
+        self.incomplete = False
         pyatspi.setTimeout(1500, 1500)
 
     def owned_pid(self, application):
@@ -583,9 +586,8 @@ class NativeUI:
                         # Only actions and button-state checks supply enabled.
                         # The visible caption alone is not an actionable control.
                         matched = matched and node.getRole() == self.api.ROLE_PUSH_BUTTON
-                    elif not matched and node.getRole() in (self.api.ROLE_TEXT, self.api.ROLE_LABEL, self.api.ROLE_ENTRY):
-                        with contextlib.suppress(NotImplementedError):
-                            matched = node.queryText().getText(0, -1) == expected
+                    # Heading, version and status expose accessible
+                    # names. Never read unrelated text fields during a pass.
                     if matched:
                         active = enabled is None or node.getState().contains(self.api.STATE_ENABLED) == enabled
                         matches.append((node, application, pid, active))
@@ -594,6 +596,7 @@ class NativeUI:
                     incomplete = True
         # Never use enabled state to choose one of two identically named buttons.
         require(len(matches) <= 1)
+        self.incomplete = incomplete
         if incomplete or not matches:
             return None
         node, application, pid, active = matches[0]
@@ -606,15 +609,18 @@ class NativeUI:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
             try:
+                self.incomplete = False
                 found = self.find(expected, enabled)
             except (LookupError, self.transient_error):
+                self.incomplete = True
                 found = None
             if found and (previous_pid is None or found[1] != previous_pid):
                 require(self.bound_pid is None or self.bound_pid == found[1], "case_evidence")
                 self.bound_pid = found[1]
                 return found
             time.sleep(0.1)
-        raise QAError("ui_deadline", selector=selector_code(expected))
+        reason = "ui_incomplete" if getattr(self, "incomplete", False) else "ui_deadline"
+        raise QAError(reason, selector=selector_code(expected))
 
     def click(self, expected, *, previous_pid=None):
         node, pid = self.wait(expected, enabled=True, previous_pid=previous_pid)
@@ -645,6 +651,10 @@ class NativeUI:
         self.previous_pid = previous_pid
         # Use the same observed preview button for the PID check and the action.
         self.click("Open interactive preview without signing in", previous_pid=previous_pid)
+        # The enabled rail icon exists behind sign-in even while the
+        # asynchronous preview transition is pending. The room switcher
+        # becomes enabled only after sign-in closes and outside Settings.
+        self.wait(ROOM_SWITCHER, enabled=True)
         self.click("Open settings")
         self.reveal_updates()
         try:
