@@ -280,6 +280,7 @@ class AppImageAcceptanceTests(unittest.TestCase):
         ui.transient_error = OSError
         ui.nonce = b"unit"
         ui.bound_pid = None
+        ui.previous_pid = None
         return ui
 
     def ui_node(self, label, *, button=False, enabled=True, children=()):
@@ -366,6 +367,7 @@ class AppImageAcceptanceTests(unittest.TestCase):
         with mock.patch.object(ui, "find", side_effect=[(old, 10), (fresh, 11), (settings, 11), (check, 11)]) as find, \
                 mock.patch.object(target.time, "sleep"):
             self.assertEqual(ui.settings(previous_pid=10), 11)
+            self.assertEqual(ui.previous_pid, 10)
         self.assertEqual(find.call_args_list, [
             mock.call("Open interactive preview without signing in", True),
             mock.call("Open interactive preview without signing in", True),
@@ -388,6 +390,21 @@ class AppImageAcceptanceTests(unittest.TestCase):
                         ui.wait(target.STATUS_PREFIX + target.AVAILABLE)
                     self.assertEqual(failure.exception.facts(), {"reason": "case_evidence"})
                     nodes[changed_step].queryAction.assert_not_called()
+
+    def test_restart_waits_for_previous_owner_to_leave_before_counting_controls(self):
+        ui = self.native_ui()
+        old = self.ui_node("Check for updates", button=True, enabled=False)
+        fresh = self.ui_node("Check for updates", button=True)
+        desktop = self.ui_node("", children=[fresh, old])
+        ui.api.Registry.getDesktop.return_value = desktop
+        ui.previous_pid = 10
+        ui.bound_pid = 11
+        with mock.patch.object(ui, "owned_pid", side_effect=lambda app: 10 if app is old else 11):
+            self.assertIsNone(ui.find("Check for updates", True))
+            old.clearCache.assert_not_called()
+            old.queryAction.assert_not_called()
+            desktop.children = [fresh]
+            self.assertEqual(ui.find("Check for updates", True), (fresh, 11))
 
     def test_previous_process_alone_cannot_satisfy_preview_before_deadline(self):
         ui = self.native_ui()

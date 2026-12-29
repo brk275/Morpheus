@@ -529,6 +529,7 @@ class NativeUI:
         self.transient_error = GLib.Error
         self.nonce = nonce.encode()
         self.bound_pid = None
+        self.previous_pid = None
         pyatspi.setTimeout(1500, 1500)
 
     def owned_pid(self, application):
@@ -564,6 +565,11 @@ class NativeUI:
             pid = self.owned_pid(application)
             if pid is None:
                 continue
+            # A single AT-SPI traversal can span the handoff. Discard the
+            # entire pass while the previous owner is still observable,
+            # even if the replacement was enumerated first.
+            if pid == self.previous_pid:
+                return None
             pending, count = [application], 0
             while pending:
                 node = pending.pop()
@@ -617,6 +623,7 @@ class NativeUI:
         return pid
 
     def settings(self, previous_pid=None):
+        self.previous_pid = previous_pid
         # Use the same observed preview button for the PID check and the action.
         self.click("Open interactive preview without signing in", previous_pid=previous_pid)
         self.click("Open settings")
