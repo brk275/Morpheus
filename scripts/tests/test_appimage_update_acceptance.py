@@ -242,6 +242,27 @@ class AppImageAcceptanceTests(unittest.TestCase):
         self.assertEqual(target.selector_code('Available version: private-value'), 'candidate_version')
         self.assertEqual(target.selector_code('private-value'), 'unknown_selector')
 
+    def test_update_worker_codes_survive_parent_validation(self):
+        import importlib.util
+        path = Path(__file__).resolve().parents[2] / "packaging/linux/appimage_diagnostics.py"
+        spec = importlib.util.spec_from_file_location("update_worker_diagnostics", path)
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        self.assertEqual(target.BUILD_COMMANDS, worker.COMMANDS)
+        self.assertEqual(target.BUILD_REASONS, worker.REASONS | {
+            "build_not_ready", "build_ineligible", "build_tool", "build_configuration", "build_output",
+            "build_identity", "build_notices", "build_capture", "build_scan", "build_cleanup", "build_unexpected"})
+        for reason, operation in (("package", "runtime-musl-build"), ("inventory_notice", "inventory-owner"),
+                                  ("python_value", "update-metadata"), ("build_identity", "client-build")):
+            message = {"reason": reason, "operation": operation}
+            output = "MORPHEUS_APPIMAGE_QA_FAILURE " + json.dumps(message)
+            self.assertEqual(target.child_failure(output).facts(), message)
+
+    def test_update_child_reports_only_allowed_input_categories(self):
+        line = 'MORPHEUS_APPIMAGE_QA_FAILURE {"reason":"command_http_forbidden","operation":"download-linuxdeploy"}'
+        self.assertEqual(target.child_failure(line).facts(),
+                         {"reason": "command_http_forbidden", "operation": "download-linuxdeploy"})
+
     def test_command_timeout_is_fixed_and_still_cleans_owned_process(self):
         with tempfile.TemporaryDirectory() as folder:
             commands = target.Commands(Path(folder))
@@ -253,20 +274,184 @@ class AppImageAcceptanceTests(unittest.TestCase):
             self.assertEqual(failure.exception.facts(), {"reason": "command_deadline", "operation": "package_build"})
             stop.assert_called_once_with(process)
 
-    def test_ui_wait_needs_a_new_process_after_restart(self):
+    def native_ui(self):
         ui = target.NativeUI.__new__(target.NativeUI)
+        ui.api = mock.Mock(ROLE_PUSH_BUTTON=43, STATE_ENABLED=7, ROLE_LABEL=1, ROLE_TEXT=2, ROLE_ENTRY=3)
+        ui.transient_error = OSError
+        ui.nonce = b"unit"
+        ui.bound_pid = None
+        ui.previous_pid = None
+        return ui
+
+    def ui_node(self, label, *, button=False, enabled=True, children=()):
+        node = mock.MagicMock()
+        node.name = label
+        node.getRole.return_value = 43 if button else 1
+        node.getState.return_value.contains.return_value = enabled
+        node.queryText.return_value.getText.return_value = label
+        node.queryAction.return_value.nActions = 1
+        node.queryAction.return_value.doAction.return_value = True
+        node.children = list(children)
+        node.get_child_count.side_effect = lambda: len(node.children)
+        node.get_child_at_index.side_effect = lambda index: node.children[index]
+        return node
+
+    def test_unavailable_children_do_not_prove_a_unique_button(self):
+        ui = self.native_ui()
+        app = self.ui_node("Open settings", button=True, children=[None])
+        ui.api.Registry.getDesktop.return_value = self.ui_node("", children=[app])
+        with mock.patch.object(ui, "owned_pid", return_value=11):
+            self.assertIsNone(ui.find("Open settings", True))
+            app.get_child_count.side_effect = lambda: -1
+            self.assertIsNone(ui.find("Open settings", True))
+
+    def test_update_button_ignores_caption_but_refuses_a_second_button_in_any_state(self):
+        ui = self.native_ui()
+        label = "Check for updates"
+        caption = self.ui_node(label)
+        button = self.ui_node(label, button=True, children=[caption])
+        app = self.ui_node("app", children=[button])
+        ui.api.Registry.getDesktop.return_value = self.ui_node("", children=[app])
+        with mock.patch.object(ui, "owned_pid", return_value=11):
+            self.assertEqual(ui.find(label, True), (button, 11))
+            self.assertIsNone(ui.find(label, False))
+            app.children = [caption]
+            self.assertIsNone(ui.find(label, True))
+            other = self.ui_node(label, button=True, enabled=False)
+            app.children = [other]
+            self.assertEqual(ui.find(label, False), (other, 11))
+            app.children = [button, other]
+            for enabled in (True, False):
+                with self.assertRaises(target.QAError):
+                    ui.find(label, enabled)
+
+    def test_status_text_remains_unique_and_incomplete_observations_are_not_accepted(self):
+        ui = self.native_ui()
+        label = target.STATUS_PREFIX + target.STAGED
+        status = self.ui_node(label)
+        other = self.ui_node("irrelevant")
+        other.queryText.return_value.getText.return_value = label
+        app = self.ui_node("app", children=[status, other])
+        ui.api.Registry.getDesktop.return_value = self.ui_node("", children=[app])
+        with mock.patch.object(ui, "owned_pid", return_value=11):
+            self.assertEqual(ui.find(label), (status, 11))
+            other.queryText.assert_not_called()
+            other.clearCache.side_effect = LookupError
+            self.assertIsNone(ui.find(label))
+            app.children = [status, self.ui_node(label)]
+            with self.assertRaises(target.QAError):
+                ui.find(label)
+
+    def test_update_observation_requires_exact_nonce_and_stable_process(self):
+        ui = self.native_ui()
+        app = self.ui_node("Open settings", button=True)
+        ui.api.Registry.getDesktop.return_value = self.ui_node("", children=[app])
+        nonce = b"MORPHEUS_UPDATE_ACCEPTANCE_NONCE=unit"
+        for invalid in (None, False, 0, -1, "11"):
+            app.get_process_id.return_value = invalid
+            with mock.patch.object(Path, "read_bytes") as read:
+                self.assertIsNone(ui.owned_pid(app))
+                read.assert_not_called()
+        app.get_process_id.return_value = 11
+        with mock.patch.object(Path, "read_bytes", return_value=nonce + b"-other\0"):
+            self.assertIsNone(ui.find("Open settings", True))
+        with mock.patch.object(Path, "read_bytes", return_value=nonce + b"\0"):
+            app.get_process_id.side_effect = [11, 12]
+            self.assertIsNone(ui.find("Open settings", True))
+        app.get_process_id.side_effect = None
+        with mock.patch.object(Path, "read_bytes", side_effect=[nonce, OSError()]):
+            self.assertIsNone(ui.find("Open settings", True))
+
+    def test_restarted_settings_uses_only_the_new_preview_and_one_process(self):
+        ui = self.native_ui()
+        old, fresh, settings, check = [self.ui_node("", button=True) for _ in range(4)]
+        heading = self.ui_node("Appearance")
+        heading.queryComponent.return_value.getExtents.return_value = (400, 200, 200, 40)
+        switcher = self.ui_node(target.ROOM_SWITCHER, button=True)
+        observations = [(old, 10), (fresh, 11), None, (switcher, 11), (settings, 11),
+                        (heading, 11), (check, 11)]
+        with mock.patch.object(ui, "find", side_effect=observations) as find, \
+                mock.patch.object(target.time, "sleep"):
+            self.assertEqual(ui.settings(previous_pid=10), 11)
+            self.assertEqual(ui.previous_pid, 10)
+        self.assertEqual(find.call_args_list, [
+            mock.call("Open interactive preview without signing in", True),
+            mock.call("Open interactive preview without signing in", True),
+            mock.call(target.ROOM_SWITCHER, True), mock.call(target.ROOM_SWITCHER, True),
+            mock.call("Open settings", True),
+            mock.call("Appearance", None),
+            mock.call("Check for updates", True)])
+        ui.api.Registry.generateMouseEvent.assert_called_with(500, 220, "b5c")
+        old.queryAction.assert_not_called()
+        switcher.queryAction.assert_not_called()
+        fresh.queryAction.return_value.doAction.assert_called_once_with(0)
+        settings.queryAction.return_value.doAction.assert_called_once_with(0)
+        check.queryAction.assert_not_called()
+
+    def test_settings_scroll_rejects_offscreen_heading(self):
+        ui = self.native_ui()
+        heading = self.ui_node("Appearance")
+        heading.queryComponent.return_value.getExtents.return_value = (0, -500, 200, 40)
+        with mock.patch.object(ui, "find", return_value=(heading, 10)), self.assertRaises(target.QAError) as failure:
+            ui.reveal_updates()
+        self.assertEqual(failure.exception.facts(), {"reason": "ui_action", "selector": "appearance"})
+        ui.api.Registry.generateMouseEvent.assert_not_called()
+
+    def test_mixed_process_evidence_is_rejected_before_unrelated_action_or_status(self):
+        for previous, first in ((None, 10), (10, 11)):
+            for changed_step in range(1, 7):
+                with self.subTest(previous=previous, changed_step=changed_step):
+                    ui = self.native_ui()
+                    nodes = [self.ui_node("", button=True) for _ in range(7)]
+                    nodes[3].queryComponent.return_value.getExtents.return_value = (400, 200, 200, 40)
+                    observations = [(node, 12 if i == changed_step else first) for i, node in enumerate(nodes)]
+                    with mock.patch.object(ui, "find", side_effect=observations), mock.patch.object(target.time, "sleep"), self.assertRaises(target.QAError) as failure:
+                        ui.settings(previous_pid=previous)
+                        ui.click("Check for updates")
+                        ui.wait(target.STATUS_PREFIX + target.AVAILABLE)
+                    self.assertEqual(failure.exception.facts(), {"reason": "case_evidence"})
+                    nodes[changed_step].queryAction.assert_not_called()
+
+    def test_restart_waits_for_previous_owner_to_leave_before_counting_controls(self):
+        ui = self.native_ui()
+        old = self.ui_node("Check for updates", button=True, enabled=False)
+        fresh = self.ui_node("Check for updates", button=True)
+        desktop = self.ui_node("", children=[fresh, old])
+        ui.api.Registry.getDesktop.return_value = desktop
+        ui.previous_pid = 10
+        ui.bound_pid = 11
+        with mock.patch.object(ui, "owned_pid", side_effect=lambda app: 10 if app is old else 11):
+            self.assertIsNone(ui.find("Check for updates", True))
+            old.clearCache.assert_not_called()
+            old.queryAction.assert_not_called()
+            desktop.children = [fresh]
+            self.assertEqual(ui.find("Check for updates", True), (fresh, 11))
+
+    def test_previous_process_alone_cannot_satisfy_preview_before_deadline(self):
+        ui = self.native_ui()
+        old = self.ui_node("", button=True)
+        with mock.patch.object(ui, "find", return_value=(old, 10)), \
+                mock.patch.object(target.time, "monotonic", side_effect=[0, 1, 150]), \
+                mock.patch.object(target.time, "sleep"), self.assertRaises(target.QAError) as failure:
+            ui.settings(previous_pid=10)
+        self.assertEqual(failure.exception.facts(), {"reason": "ui_deadline", "selector": "preview"})
+        self.assertIsNone(ui.bound_pid)
+        old.queryAction.assert_not_called()
+
+    def test_ui_wait_needs_a_new_process_after_restart(self):
+        ui = self.native_ui()
         node = mock.Mock()
         with mock.patch.object(ui, "find", side_effect=[(node, 10), (node, 11)]), mock.patch.object(target.time, "sleep"):
             self.assertEqual(ui.wait("button", previous_pid=10), (node, 11))
 
     def test_ui_click_requires_enabled_real_accessibility_action(self):
-        ui = target.NativeUI.__new__(target.NativeUI)
+        ui = self.native_ui()
         node = mock.Mock()
         node.queryAction.return_value.nActions = 1
         node.queryAction.return_value.doAction.return_value = True
         with mock.patch.object(ui, "wait", return_value=(node, 11)) as wait:
             self.assertEqual(ui.click("Restart to update"), 11)
-        wait.assert_called_once_with("Restart to update", enabled=True)
+        wait.assert_called_once_with("Restart to update", enabled=True, previous_pid=None)
         node.queryAction.return_value.doAction.assert_called_once_with(0)
 
 

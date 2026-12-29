@@ -605,11 +605,14 @@ def validate_update_parameters(update):
                 or url.netloc != "127.0.0.1:" + str(url.port)):
             raise ValueError()
         lines = base64.b64decode(key, validate=True).decode("ascii").splitlines()
-        if (len(lines) != 2 or not lines[0].startswith("untrusted comment: minisign public key ")
-                or len(lines[0]) > 256 or any(ord(c) < 32 or ord(c) > 126 for c in lines[0])):
+        if len(lines) != 2:
             raise ValueError()
         raw = base64.b64decode(lines[1], validate=True)
         if len(raw) != 42 or raw[:2] not in (b"Ed", b"ED"):
+            raise ValueError()
+        # cargo-packager encodes minisign's PublicKeyBox, including the little-endian key ID.
+        key_id = int.from_bytes(raw[2:10], "little")
+        if lines[0] != f"untrusted comment: minisign public key: {key_id:016X}":
             raise ValueError()
     except (ValueError, UnicodeError):
         raise PackageFailure("configuration") from None
@@ -619,6 +622,19 @@ def validate_update_parameters(update):
             or type(proof.get("inventory_sha256")) is not str
             or not re.fullmatch(r"[0-9a-f]{64}", proof["inventory_sha256"])):
         raise PackageFailure("identity")
+
+
+def update_failure(error, command):
+    # Emit only fixed categories. No command arguments, responses or exception text.
+    if type(error) is SourceRevisionError:
+        reason = "artifact_identity"
+    elif type(error) is PackageFailure:
+        reason = "build_" + error.reason
+    else:
+        reason = diagnostics.reason(error)
+        if reason not in diagnostics.REASONS:
+            reason = "unknown"
+    return {"reason": reason, "operation": command if type(command) is str and command in diagnostics.COMMANDS else "package_build"}
 
 
 def update_build(plan_path, scanner):
@@ -678,6 +694,7 @@ def update_build(plan_path, scanner):
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
     safe_git = [git, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                 "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
+    failure = None
     try:
         head = runner.run("source-head", [*safe_git, "rev-parse", "--verify", "HEAD^{commit}"],
                           cwd=reference, env=git_env, timeout=20, output_limit=128)
@@ -696,10 +713,15 @@ def update_build(plan_path, scanner):
         # Same original-SONAME client, fixed static runtime, notices/deployment
         # and embedded-byte checks as the normal canonical builder.
         build_unsigned(runner, root, tools=tools, environment=environment, notices=notices, target=target, update=update)
+    except Exception as error:
+        failure = error
+        raise
     finally:
-        # Build-only is not scan-only: all child groups are already reaped by
-        # OwnedRunner, and private output cannot bypass the independent scan.
+        # Withhold even the command category if the private scan fails.
         scan_private_logs(root, owned_tool(scanner))
+        if failure is not None:
+            facts = update_failure(failure, runner.last_stage)
+            print("MORPHEUS_APPIMAGE_QA_FAILURE " + json.dumps(facts, sort_keys=True), flush=True)
     print('MORPHEUS_APPIMAGE_UPDATE_BUILD {"built":true,"installed_capture_passed":false}')
 
 

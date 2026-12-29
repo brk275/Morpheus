@@ -577,20 +577,32 @@ class DownloadAndEnvironmentTests(unittest.TestCase):
         self.assertNotIn("private", result.values())
 
     def test_update_compile_inputs_are_only_bounded_loopback_public_metadata(self):
-        public = base64.b64encode(b"Ed" + bytes(40)).decode()
-        key = base64.b64encode(("untrusted comment: minisign public key 0000000000000000\n" + public + "\n").encode()).decode()
+        def boxed_key(header="untrusted comment: minisign public key: 00000000000000AB", tag=b"Ed"):
+            raw = tag + bytes.fromhex("ab00000000000000") + bytes(32)
+            return base64.b64encode(header.encode() + b"\n" + base64.b64encode(raw) + b"\n").decode()
+
+        key = boxed_key()
         valid = {"version": "0.1.0-updateqa.1", "feed": "https://127.0.0.1:12345/feed.json", "public_key": key,
                  "source_proof": {"variant": "updateqa-version-only", "version": "0.1.0-updateqa.1", "inventory_sha256": "a" * 64}}
         P.validate_update_parameters(valid)
-        alternate = base64.b64encode(b"ED" + bytes(40)).decode()
-        P.validate_update_parameters(valid | {"public_key": base64.b64encode(("untrusted comment: minisign public key 0000000000000000\n" + alternate + "\n").encode()).decode()})
+        P.validate_update_parameters(valid | {"public_key": boxed_key(tag=b"ED")})
         for change in ({"feed": "http://127.0.0.1:12345/feed.json"}, {"feed": "https://remote.invalid/feed.json"},
                        {"feed": "https://user@127.0.0.1:12345/feed.json"}, {"feed": "https://127.0.0.1:12345/feed.json?x=1"},
                        {"version": "0.1.0"}, {"public_key": "private-value"},
+                       {"public_key": boxed_key("untrusted comment: minisign public key 00000000000000AB")},
+                       {"public_key": boxed_key("untrusted comment: minisign public key: AB00000000000000")},
+                       {"public_key": boxed_key(tag=b"XX")},
                        {"public_key": base64.b64encode(b"untrusted comment: minisign encrypted secret key\nwrong\n").decode()},
                        {"source_proof": {"variant": "arbitrary-export"}}):
             with self.subTest(change=list(change)), self.assertRaises(P.PackageFailure):
                 P.validate_update_parameters(valid | change)
+
+    def test_update_failure_uses_fixed_codes_without_exception_text(self):
+        self.assertEqual(P.update_failure(M.PackageDownloadFailure("http_forbidden"), "download-linuxdeploy"),
+                         {"operation": "download-linuxdeploy", "reason": "command_http_forbidden"})
+        self.assertEqual(P.update_failure(P.PackageFailure("configuration"), "/private/path"),
+                         {"operation": "package_build", "reason": "build_configuration"})
+        self.assertNotIn("private-value", str(P.update_failure(ValueError("private-value"), "source-archive")))
 
     def test_update_source_archive_requires_clean_selected_head_and_complete_version_proof(self):
         revision = "a" * 40
@@ -617,7 +629,7 @@ class DownloadAndEnvironmentTests(unittest.TestCase):
                                "GITHUB_EVENT_PATH": str(event), "GITHUB_ACTOR": "brk275",
                                "GITHUB_TRIGGERING_ACTOR": "brk275", "GITHUB_ACTOR_ID": "42"}
                 archive, proof = b"synthetic complete archive", {"fixture": "version-only proof"}
-                runner = SimpleNamespace(run=mock.Mock(side_effect=[head, clean]),
+                runner = SimpleNamespace(last_stage="source-head", run=mock.Mock(side_effect=[head, clean]),
                                          source_archive=mock.Mock(return_value=archive))
                 with mock.patch.dict(P.os.environ, environment, clear=True), \
                         mock.patch.object(P, "ROOT", exported), \
