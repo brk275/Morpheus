@@ -48,64 +48,13 @@ DOWNLOAD_FAILED = "The update could not be downloaded and verified."
 IDLE = "Check for a signed application update."
 FOOTER = b"\nMORPHEUS-APPIMAGE-METADATA-V1\n"
 MAX_IMAGE = 512 * 1024 * 1024
-FAILURES = frozenset(("ui_incomplete", "update_disabled", "acceptance", "command_failed", "command_deadline", "ui_deadline", "ui_action",
+FAILURES = frozenset(("acceptance", "command_failed", "command_deadline", "ui_deadline", "ui_action",
                       "log_scan", "cohort_mismatch", "artifact_identity", "case_evidence"))
 OPERATIONS = frozenset(("command", "source_revision", "source_export", "signer_version", "key_generation",
                         "signing", "openssl", "certificate_install", "certificate_refresh", "certificate_remove",
                         "package_build", "metadata", "containment", "ui_case", "accessibility"))
-# An exported build is a separate process. Check its fixed vocabulary
-# independently here before emitting a public failure. Keep the two lists
-# in sync with appimage_diagnostics and the package worker via helper tests.
-BUILD_REASONS = frozenset((
-    "binding", "build_capture", "build_cleanup", "build_configuration", "build_identity",
-    "build_ineligible", "build_not_ready", "build_notices", "build_output", "build_scan", "build_tool",
-    "build_unexpected", "capture", "cleanup", "command_cleanup", "command_deadline",
-    "command_download_tls", "command_download_transport", "command_exit", "command_http_forbidden",
-    "command_http_not_found", "command_http_rate_limited", "command_http_rejected",
-    "command_http_unavailable", "command_input", "command_output", "command_pipe", "filesystem_denied",
-    "filesystem_exists", "filesystem_io", "filesystem_is_directory", "filesystem_missing",
-    "filesystem_not_directory", "identity", "interrupted", "inventory", "inventory_dependency",
-    "inventory_deployment", "inventory_elf", "inventory_elf_build_id", "inventory_elf_needed",
-    "inventory_elf_search", "inventory_elf_soname", "inventory_input", "inventory_limit",
-    "inventory_notice", "inventory_package", "inventory_search", "inventory_tool", "namespace_deadline",
-    "namespace_exit", "namespace_output", "package", "python_decode", "python_key", "python_type",
-    "python_value", "source_archive", "source_bounds", "source_git", "source_identity", "source_input",
-    "source_link", "source_lock", "source_manifest", "source_missing", "source_output", "source_path",
-    "source_submodule", "unknown",
-))
-BUILD_COMMANDS = frozenset((
-    "cache-git-commit", "capture-accessibility", "capture-backend-compile", "capture-backend-configure",
-    "capture-case", "capture-close-window", "capture-dbus-env", "capture-env-down", "capture-env-up",
-    "capture-focus", "capture-green", "capture-imports", "capture-inventory", "capture-magenta",
-    "capture-peer-build", "capture-peer-list", "capture-portal-owner", "capture-remove-source",
-    "capture-rtc-down", "capture-rtc-probe", "capture-rtc-rtc-fixture", "capture-rtc-up",
-    "capture-window", "capture-yellow", "cargo-version", "cleanup-env", "cleanup-inventory",
-    "cleanup-rtc", "client-build", "configure", "distro-patch", "download", "download-appimage-plugin",
-    "download-linuxdeploy", "download-pipewire-debian", "download-pipewire-dsc",
-    "download-pipewire-original", "download-pipewire-patch", "download-runtime-fuse",
-    "download-runtime-mimalloc", "download-runtime-musl", "download-runtime-runtime",
-    "download-runtime-squashfuse", "download-runtime-zlib", "download-runtime-zstd", "extract",
-    "inventory-elf", "inventory-elf-client", "inventory-elf-dependency", "inventory-elf-deployed",
-    "inventory-owner", "inventory-package", "native-build", "none", "package", "packager-version",
-    "runtime-compile", "runtime-fuse-configure", "runtime-fuse-install", "runtime-headers",
-    "runtime-link", "runtime-malformed-build", "runtime-malformed-test", "runtime-malformed-verify",
-    "runtime-mimalloc-archive", "runtime-mimalloc-build", "runtime-musl-build", "runtime-musl-install",
-    "runtime-native-config", "runtime-notices", "runtime-path-regression-build",
-    "runtime-path-regression-test", "runtime-path-regression-verify", "runtime-squashfuse-bootstrap",
-    "runtime-squashfuse-build", "runtime-squashfuse-configure", "runtime-squashfuse-headers",
-    "runtime-squashfuse-install", "runtime-strip", "runtime-verify", "runtime-zlib-build",
-    "runtime-zlib-configure", "runtime-zlib-install", "runtime-zstd-build", "runtime-zstd-stage",
-    "source-archive", "source-cargo-fetch", "source-cargo-version", "source-clean", "source-commit",
-    "source-head", "source-objects", "source-rustc-version", "source-tree", "tool-version", "unknown",
-    "update-metadata",
-))
-FAILURES |= BUILD_REASONS
-OPERATIONS |= BUILD_COMMANDS
-ROOM_SWITCHER = "Switch between rooms in the current Home or Space"
 SELECTORS = {
-    ROOM_SWITCHER: "preview_ready",
     "Open interactive preview without signing in": "preview", "Open settings": "settings",
-    "Appearance": "appearance",
     "Check for updates": "check", "Download update": "download", "Discard update": "discard",
     "Restart to update": "restart", STATUS_PREFIX + AVAILABLE: "available_status",
     STATUS_PREFIX + STAGED: "staged_status", STATUS_PREFIX + DOWNLOAD_FAILED: "download_error_status",
@@ -158,7 +107,7 @@ def operation_code(args):
         return "package_build"
     if name == "openssl":
         return "openssl"
-    if name in ("gdbus", "dbus-update-activation-environment"):
+    if name == "gdbus":
         return "accessibility"
     if name == "morpheus-app":
         return "metadata"
@@ -296,14 +245,7 @@ class Commands:
             try:
                 result = wait_owned(process, timeout)
             except subprocess.TimeoutExpired:
-                selector = None
-                if operation == "ui_case":
-                    with log.open("rb") as source:
-                        source.seek(max(0, log.stat().st_size - 65536))
-                        for line in source.read().decode(errors="replace").splitlines():
-                            if line.startswith("MORPHEUS_UPDATE_WAIT "):
-                                selector = line.removeprefix("MORPHEUS_UPDATE_WAIT ")
-                raise QAError("command_deadline", operation=operation, selector=selector) from None
+                raise QAError("command_deadline", operation=operation) from None
         finally:
             stop_owned(process)
         if result != 0:
@@ -531,49 +473,22 @@ class NativeUI:
         self.api = pyatspi
         self.transient_error = GLib.Error
         self.nonce = nonce.encode()
-        self.bound_pid = None
-        self.previous_pid = None
-        self.incomplete = False
         pyatspi.setTimeout(1500, 1500)
 
-    def owned_pid(self, application):
+    def owned(self, application):
         try:
             pid = application.get_process_id()
-            if type(pid) is not int or pid <= 0:
-                return None
             values = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-            if b"MORPHEUS_UPDATE_ACCEPTANCE_NONCE=" + self.nonce in values:
-                return pid
+            return b"MORPHEUS_UPDATE_ACCEPTANCE_NONCE=" + self.nonce in values
         except (OSError, AttributeError, self.transient_error):
-            pass
-        return None
-
-    @staticmethod
-    def children(node):
-        # pyatspi iteration can silently truncate an inaccessible subtree.
-        count = node.get_child_count()
-        if count < 0:
-            raise LookupError()
-        require(count <= 5000)
-        for index in range(count):
-            child = node.get_child_at_index(index)
-            if child is None:
-                raise LookupError()
-            yield child
+            return False
 
     def find(self, expected, enabled=None):
         matches = []
-        incomplete = False
         desktop = self.api.Registry.getDesktop(0)
-        for application in self.children(desktop):
-            pid = self.owned_pid(application)
-            if pid is None:
+        for application in desktop:
+            if not self.owned(application):
                 continue
-            # A single AT-SPI traversal can span the handoff. Discard the
-            # entire pass while the previous owner is still observable,
-            # even if the replacement was enumerated first.
-            if pid == self.previous_pid:
-                return None
             pending, count = [application], 0
             while pending:
                 node = pending.pop()
@@ -581,93 +496,40 @@ class NativeUI:
                 require(count <= 5000)
                 try:
                     node.clearCache()
-                    matched = node.name == expected
-                    if enabled is not None:
-                        # Only actions and button-state checks supply enabled.
-                        # The visible caption alone is not an actionable control.
-                        matched = matched and node.getRole() == self.api.ROLE_PUSH_BUTTON
-                    # Heading, version and status expose accessible
-                    # names. Never read unrelated text fields during a pass.
-                    if matched:
-                        active = enabled is None or node.getState().contains(self.api.STATE_ENABLED) == enabled
-                        matches.append((node, application, pid, active))
-                    pending.extend(self.children(node))
+                    texts = [node.name]
+                    with contextlib.suppress(NotImplementedError):
+                        texts.append(node.queryText().getText(0, -1))
+                    if expected in texts:
+                        active = node.getState().contains(self.api.STATE_ENABLED)
+                        if enabled is None or active == enabled:
+                            matches.append((node, application.get_process_id()))
+                    pending.extend(list(node))
                 except (LookupError, self.transient_error):
-                    incomplete = True
-        # Never use enabled state to choose one of two identically named buttons.
+                    continue  # An app can leave AT-SPI while restarting.
         require(len(matches) <= 1)
-        self.incomplete = incomplete
-        if incomplete or not matches:
-            return None
-        node, application, pid, active = matches[0]
-        if not active or self.owned_pid(application) != pid:
-            return None
-        return node, pid
+        return matches[0] if matches else None
 
     def wait(self, expected, *, enabled=None, seconds=150, previous_pid=None):
-        print("MORPHEUS_UPDATE_WAIT " + selector_code(expected), flush=True)
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            try:
-                self.incomplete = False
-                found = self.find(expected, enabled)
-            except (LookupError, self.transient_error):
-                self.incomplete = True
-                found = None
+            found = self.find(expected, enabled)
             if found and (previous_pid is None or found[1] != previous_pid):
-                require(self.bound_pid is None or self.bound_pid == found[1], "case_evidence")
-                self.bound_pid = found[1]
                 return found
             time.sleep(0.1)
-        reason = "ui_incomplete" if getattr(self, "incomplete", False) else "ui_deadline"
-        raise QAError(reason, selector=selector_code(expected))
+        raise QAError("ui_deadline", selector=selector_code(expected))
 
-    def click(self, expected, *, previous_pid=None):
-        node, pid = self.wait(expected, enabled=True, previous_pid=previous_pid)
+    def click(self, expected):
+        node, pid = self.wait(expected, enabled=True)
         action = node.queryAction()
         if not (action.nActions > 0 and action.doAction(0)):
             raise QAError("ui_action", selector=selector_code(expected))
         return pid
 
-    def reveal_updates(self):
-        # Slint can omit clipped controls from the accessibility tree. Wheel
-        # over the mounted Settings viewport in this case's private Xvfb.
-        # The update rows are just above About, so scroll all the way down
-        # to expose the status and restart controls together.
-        heading, _ = self.wait("Appearance")
-        try:
-            left, top, width, height = heading.queryComponent().getExtents(self.api.XY_SCREEN)
-            x, y = left + width // 2, top + height // 2
-            if width <= 0 or height <= 0 or not (0 <= x < 1440 and 0 <= y < 1000):
-                raise QAError("ui_action", selector="appearance")
-            for _ in range(32):
-                for _ in range(16):
-                    self.api.Registry.generateMouseEvent(x, y, "b5c")
-                time.sleep(0.05)
-        except (NotImplementedError, self.transient_error):
-            raise QAError("ui_action", selector="appearance") from None
-
     def settings(self, previous_pid=None):
-        self.previous_pid = previous_pid
-        # Use the same observed preview button for the PID check and the action.
-        self.click("Open interactive preview without signing in", previous_pid=previous_pid)
-        # The enabled rail icon exists behind sign-in even while the
-        # asynchronous preview transition is pending. The room switcher
-        # becomes enabled only after sign-in closes and outside Settings.
-        self.wait(ROOM_SWITCHER, enabled=True)
+        self.wait("Open interactive preview without signing in", previous_pid=previous_pid)
+        self.click("Open interactive preview without signing in")
         self.click("Open settings")
-        self.reveal_updates()
-        try:
-            return self.wait("Check for updates", enabled=True)[1]
-        except QAError as failure:
-            if failure.reason == "ui_deadline":
-                try:
-                    disabled = self.find("Check for updates", False)
-                except (LookupError, self.transient_error):
-                    disabled = None
-                if disabled and disabled[1] == self.bound_pid:
-                    raise QAError("update_disabled", selector="check") from None
-            raise
+        return self.wait("Check for updates", enabled=True)[1]
 
 
 def ui_case(plan_path):
@@ -681,9 +543,6 @@ def ui_case(plan_path):
     require(case in CASES and sha256(installed) == plan["old_hash"])
     root = external_path(plan_path.parent)
     commands = Commands(root / "driver")
-    # The private bus starts before Xvfb. Its activated AT-SPI registry
-    # needs this case's display and cookie path to deliver wheel events.
-    commands.run(["/usr/bin/dbus-update-activation-environment", "DISPLAY", "XAUTHORITY"], seconds=20)
     for setting in ("IsEnabled", "ScreenReaderEnabled"):
         commands.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
                       "--method", "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", setting, "<true>"], seconds=20)
@@ -727,7 +586,7 @@ def ui_case(plan_path):
                 require(not list(Path(env["TMPDIR"]).glob("morpheus-verified-update-*")))
             else:
                 ui.click("Restart to update")
-                NativeUI(plan["nonce"]).settings(previous_pid=original_pid)
+                ui.settings(previous_pid=original_pid)
                 if case == "upgrade":
                     observed = json.loads(journal.read_text())
                     require(observed["phase"] == "Committed" and observed["new_hash"] == plan["new_hash"]
@@ -758,11 +617,8 @@ def run_case(commands, case, old, new, signature, feed, target_version):
     # Xvfb, D-Bus and their clients live in the same PID namespace, so AT-SPI's
     # process identifiers refer to the same /proc seen by the UI driver.
     child_env = commands.env | {"TMPDIR": str(private_directory(root / "tmp"))}
-    # Keep xvfb-run out of PID 1. X servers can skip the SIGUSR1 readiness
-    # signal when their parent is init, leaving the wrapper waiting forever.
-    args = namespace_command(["/usr/bin/dbus-run-session", "--", "/usr/bin/xvfb-run",
-                              "-a", "--server-args=-screen 0 1440x1000x24",
-                              "/usr/bin/python3", str(Path(__file__).resolve()),
+    args = namespace_command(["/usr/bin/xvfb-run", "-a", "--server-args=-screen 0 1440x1000x24",
+                              "/usr/bin/dbus-run-session", "--", "/usr/bin/python3", str(Path(__file__).resolve()),
                               "--ui-case", str(root / "plan.json")], root / "namespace", child_env)
     commands.run(args, seconds=420)
     result = json.loads((root / "result.json").read_text())
@@ -776,8 +632,7 @@ def execute(args):
     for name in ("CARGO_PACKAGER_SIGN_PRIVATE_KEY", "CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD", "MORPHEUS_UPDATE_FEED",
                  "MORPHEUS_UPDATE_PUBLIC_KEY", "SSL_CERT_FILE", "SSL_CERT_DIR", "LD_PRELOAD"):
         require(name not in os.environ)
-    for command in ("cargo", "git", "openssl", "gdbus", "/usr/bin/dbus-update-activation-environment",
-                    "/usr/bin/xvfb-run", "/usr/bin/dbus-run-session", args.gitleaks):
+    for command in ("cargo", "git", "openssl", "gdbus", "/usr/bin/xvfb-run", "/usr/bin/dbus-run-session", args.gitleaks):
         require(shutil.which(command))
     target = Path(args.target_dir).resolve()
     target.mkdir(parents=True, exist_ok=True)

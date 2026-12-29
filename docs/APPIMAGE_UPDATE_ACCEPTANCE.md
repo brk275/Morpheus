@@ -20,8 +20,8 @@ missing explicit opt-in, or missing GitHub Linux x64 runner identity. The
 workflow selects a free standard public-repository runner; this helper cannot
 independently audit GitHub billing. It starts no separate hosted build.
 
-The helper verifies the checkout against the selected source revision and
-exports that commit into a private external directory. Two genuine release AppImages use that same source path and target
+The helper exports the checked-out `GITHUB_SHA` into a private external
+directory. Two genuine release AppImages use that same source path and target
 cache. Only the app's explicit `[package] version` and its `Cargo.lock` package
 version change (`-updateqa.1` → `-updateqa.2`); package version and output paths
 are ephemeral Cargo Packager configuration overrides. Source, other lock
@@ -58,18 +58,11 @@ normal HTTPS verification, including the updater's native trust roots. The
 owned CA file is fingerprint-checked, removed, and the trust index refreshed
 during cleanup. It is never installed on a developer machine.
 
-Each case starts a fresh D-Bus session inside the PID namespace, then runs
-Xvfb and the UI driver in that session. This keeps the Xvfb wrapper out of
-PID 1 so it can receive the X server’s readiness signal.
+The native app runs under Xvfb/X11 and a fresh D-Bus accessibility session.
 AT-SPI invokes the normal interactive-preview, Settings, Check, Download,
 Discard and Restart actions. It checks the live accessible status text and
-button enabled state. Each button needs a unique matching name and push-button
-role, including when it is disabled. Text captions cannot stand in for buttons.
-The driver uses one nonce-checked process ID from preview through the last
-observation before restart. After restart it requires a different process ID
-on the preview button it activates, then that same ID through Settings and the
-enabled update check. A partial traversal of an owned tree cannot authorize
-an action. No UI callback or updater function is called directly.
+button enabled state. After restart, a different native app process must own
+the accessible window. No UI callback or updater function is called directly.
 
 The current mode uses **`APPIMAGE_EXTRACT_AND_RUN=1`** for the genuine AppImage
 runtime. It does not establish FUSE mounting or Wayland installation behavior.

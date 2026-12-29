@@ -621,19 +621,6 @@ def validate_update_parameters(update):
         raise PackageFailure("identity")
 
 
-def update_failure(error, command):
-    # Emit only fixed categories. No command arguments, responses or exception text.
-    if type(error) is SourceRevisionError:
-        reason = "artifact_identity"
-    elif type(error) is PackageFailure:
-        reason = "build_" + error.reason
-    else:
-        reason = diagnostics.reason(error)
-        if reason not in diagnostics.REASONS:
-            reason = "unknown"
-    return {"reason": reason, "operation": command if type(command) is str and command in diagnostics.COMMANDS else "package_build"}
-
-
 def update_build(plan_path, scanner):
     """Private build-only capability for the unchanged installed update gate.
 
@@ -691,7 +678,6 @@ def update_build(plan_path, scanner):
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
     safe_git = [git, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                 "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
-    failure = None
     try:
         head = runner.run("source-head", [*safe_git, "rev-parse", "--verify", "HEAD^{commit}"],
                           cwd=reference, env=git_env, timeout=20, output_limit=128)
@@ -710,15 +696,10 @@ def update_build(plan_path, scanner):
         # Same original-SONAME client, fixed static runtime, notices/deployment
         # and embedded-byte checks as the normal canonical builder.
         build_unsigned(runner, root, tools=tools, environment=environment, notices=notices, target=target, update=update)
-    except Exception as error:
-        failure = error
-        raise
     finally:
-        # Withhold even the command category if the private scan fails.
+        # Build-only is not scan-only: all child groups are already reaped by
+        # OwnedRunner, and private output cannot bypass the independent scan.
         scan_private_logs(root, owned_tool(scanner))
-        if failure is not None:
-            facts = update_failure(failure, runner.last_stage)
-            print("MORPHEUS_APPIMAGE_QA_FAILURE " + json.dumps(facts, sort_keys=True), flush=True)
     print('MORPHEUS_APPIMAGE_UPDATE_BUILD {"built":true,"installed_capture_passed":false}')
 
 
