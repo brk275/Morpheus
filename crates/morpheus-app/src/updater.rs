@@ -15,7 +15,7 @@
 
 use std::{
     fmt,
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::{
@@ -220,11 +220,9 @@ impl InstallLocation {
             if !metadata.is_file() {
                 return Err(UpdateError::UnsupportedPackage);
             }
+            #[cfg(target_os = "linux")]
             if kind == PackageKind::LinuxAppImage {
-                OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .map_err(|_| UpdateError::NotWritable)?;
+                linux_transaction::check_image_permissions(&path)?;
             }
         } else if !metadata.is_dir() {
             return Err(UpdateError::UnsupportedPackage);

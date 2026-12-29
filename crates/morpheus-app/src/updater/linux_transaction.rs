@@ -406,6 +406,20 @@ fn open_file(path: &Path) -> Result<File, UpdateError> {
     Ok(file)
 }
 
+// The AppImage runtime can still be executing this inode. Opening it for
+// writing fails with ETXTBSY even for its owner. Installation replaces the
+// directory entry by rename, never by writing through the running image.
+// Keep the owner-write requirement on the same validated descriptor. The
+// caller separately probes actual creation in the containing directory.
+pub(super) fn check_image_permissions(path: &Path) -> Result<(), UpdateError> {
+    let file = open_file(path).map_err(|_| UpdateError::NotWritable)?;
+    let metadata = file.metadata().map_err(|_| UpdateError::NotWritable)?;
+    if metadata.mode() & 0o200 == 0 {
+        return Err(UpdateError::NotWritable);
+    }
+    Ok(())
+}
+
 fn bounded_read(path: &Path, limit: u64) -> Result<Vec<u8>, UpdateError> {
     let file = open_file(path)?;
     if file

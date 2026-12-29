@@ -1,6 +1,41 @@
 use super::*;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
+#[test]
+fn running_image_allows_replace_without_opening_for_write() {
+    use super::super::{InstallLocation, PackageKind};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("Morpheus.AppImage");
+    // Hold a disposable executable open as the runtime does during a check.
+    fs::copy("/bin/cat", &path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = Command::new(&path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let write = OpenOptions::new().write(true).open(&path);
+    let check = || InstallLocation::writable(PackageKind::LinuxAppImage, path.clone());
+    let running = check();
+    // wait closes the stdin pipe, letting cat exit before any assertion.
+    assert!(child.wait().unwrap().success());
+    assert_eq!(write.unwrap_err().raw_os_error(), Some(libc::ETXTBSY));
+    assert!(running.is_ok());
+
+    for mode in [0o500, 0o720, 0o702] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(matches!(check(), Err(UpdateError::NotWritable)));
+    }
+    let link = root.path().join("link.AppImage");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&path, &link).unwrap();
+    assert!(matches!(
+        InstallLocation::writable(PackageKind::LinuxAppImage, link),
+        Err(UpdateError::NotWritable)
+    ));
+}
+
 fn image(metadata: &PackageMetadata, body: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0; 64];
     bytes[..4].copy_from_slice(b"\x7fELF");
