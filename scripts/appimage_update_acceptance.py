@@ -53,18 +53,54 @@ FAILURES = frozenset(("acceptance", "command_failed", "command_deadline", "ui_de
 OPERATIONS = frozenset(("command", "source_revision", "source_export", "signer_version", "key_generation",
                         "signing", "openssl", "certificate_install", "certificate_refresh", "certificate_remove",
                         "package_build", "metadata", "containment", "ui_case", "accessibility"))
-# Independent allowlists for the build worker's scanned failure record.
-FAILURES |= frozenset(("build_identity", "build_tool", "build_configuration", "build_output",
-                       "build_notices", "command_deadline", "command_output", "command_exit", "command_pipe",
-                       "command_cleanup", "command_input", "command_http_forbidden", "command_http_not_found",
-                       "command_http_rate_limited", "command_http_unavailable", "command_http_rejected",
-                       "command_download_transport", "command_download_tls"))
-OPERATIONS |= frozenset(("source-head", "source-clean", "source-archive", "cargo-version", "packager-version",
-                         "download-linuxdeploy", "download-appimage-plugin", "download-pipewire-dsc",
-                         "download-pipewire-original", "download-pipewire-debian", "download-pipewire-patch",
-                         "download-runtime-fuse", "download-runtime-mimalloc", "download-runtime-musl",
-                         "download-runtime-runtime", "download-runtime-squashfuse", "download-runtime-zlib",
-                         "download-runtime-zstd", "native-build", "package", "extract", "update-metadata"))
+# An exported build is a separate process. Check its fixed vocabulary
+# independently here before emitting a public failure. Keep the two lists
+# in sync with appimage_diagnostics and the package worker via helper tests.
+BUILD_REASONS = frozenset((
+    "binding", "build_capture", "build_cleanup", "build_configuration", "build_identity",
+    "build_ineligible", "build_not_ready", "build_notices", "build_output", "build_scan", "build_tool",
+    "build_unexpected", "capture", "cleanup", "command_cleanup", "command_deadline",
+    "command_download_tls", "command_download_transport", "command_exit", "command_http_forbidden",
+    "command_http_not_found", "command_http_rate_limited", "command_http_rejected",
+    "command_http_unavailable", "command_input", "command_output", "command_pipe", "filesystem_denied",
+    "filesystem_exists", "filesystem_io", "filesystem_is_directory", "filesystem_missing",
+    "filesystem_not_directory", "identity", "interrupted", "inventory", "inventory_dependency",
+    "inventory_deployment", "inventory_elf", "inventory_elf_build_id", "inventory_elf_needed",
+    "inventory_elf_search", "inventory_elf_soname", "inventory_input", "inventory_limit",
+    "inventory_notice", "inventory_package", "inventory_search", "inventory_tool", "namespace_deadline",
+    "namespace_exit", "namespace_output", "package", "python_decode", "python_key", "python_type",
+    "python_value", "source_archive", "source_bounds", "source_git", "source_identity", "source_input",
+    "source_link", "source_lock", "source_manifest", "source_missing", "source_output", "source_path",
+    "source_submodule", "unknown",
+))
+BUILD_COMMANDS = frozenset((
+    "cache-git-commit", "capture-accessibility", "capture-backend-compile", "capture-backend-configure",
+    "capture-case", "capture-close-window", "capture-dbus-env", "capture-env-down", "capture-env-up",
+    "capture-focus", "capture-green", "capture-imports", "capture-inventory", "capture-magenta",
+    "capture-peer-build", "capture-peer-list", "capture-portal-owner", "capture-remove-source",
+    "capture-rtc-down", "capture-rtc-probe", "capture-rtc-rtc-fixture", "capture-rtc-up",
+    "capture-window", "capture-yellow", "cargo-version", "cleanup-env", "cleanup-inventory",
+    "cleanup-rtc", "client-build", "configure", "distro-patch", "download", "download-appimage-plugin",
+    "download-linuxdeploy", "download-pipewire-debian", "download-pipewire-dsc",
+    "download-pipewire-original", "download-pipewire-patch", "download-runtime-fuse",
+    "download-runtime-mimalloc", "download-runtime-musl", "download-runtime-runtime",
+    "download-runtime-squashfuse", "download-runtime-zlib", "download-runtime-zstd", "extract",
+    "inventory-elf", "inventory-elf-client", "inventory-elf-dependency", "inventory-elf-deployed",
+    "inventory-owner", "inventory-package", "native-build", "none", "package", "packager-version",
+    "runtime-compile", "runtime-fuse-configure", "runtime-fuse-install", "runtime-headers",
+    "runtime-link", "runtime-malformed-build", "runtime-malformed-test", "runtime-malformed-verify",
+    "runtime-mimalloc-archive", "runtime-mimalloc-build", "runtime-musl-build", "runtime-musl-install",
+    "runtime-native-config", "runtime-notices", "runtime-path-regression-build",
+    "runtime-path-regression-test", "runtime-path-regression-verify", "runtime-squashfuse-bootstrap",
+    "runtime-squashfuse-build", "runtime-squashfuse-configure", "runtime-squashfuse-headers",
+    "runtime-squashfuse-install", "runtime-strip", "runtime-verify", "runtime-zlib-build",
+    "runtime-zlib-configure", "runtime-zlib-install", "runtime-zstd-build", "runtime-zstd-stage",
+    "source-archive", "source-cargo-fetch", "source-cargo-version", "source-clean", "source-commit",
+    "source-head", "source-objects", "source-rustc-version", "source-tree", "tool-version", "unknown",
+    "update-metadata",
+))
+FAILURES |= BUILD_REASONS
+OPERATIONS |= BUILD_COMMANDS
 SELECTORS = {
     "Open interactive preview without signing in": "preview", "Open settings": "settings",
     "Check for updates": "check", "Download update": "download", "Discard update": "discard",

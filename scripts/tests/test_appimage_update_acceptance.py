@@ -242,6 +242,22 @@ class AppImageAcceptanceTests(unittest.TestCase):
         self.assertEqual(target.selector_code('Available version: private-value'), 'candidate_version')
         self.assertEqual(target.selector_code('private-value'), 'unknown_selector')
 
+    def test_update_worker_codes_survive_parent_validation(self):
+        import importlib.util
+        path = Path(__file__).resolve().parents[2] / "packaging/linux/appimage_diagnostics.py"
+        spec = importlib.util.spec_from_file_location("update_worker_diagnostics", path)
+        worker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(worker)
+        self.assertEqual(target.BUILD_COMMANDS, worker.COMMANDS)
+        self.assertEqual(target.BUILD_REASONS, worker.REASONS | {
+            "build_not_ready", "build_ineligible", "build_tool", "build_configuration", "build_output",
+            "build_identity", "build_notices", "build_capture", "build_scan", "build_cleanup", "build_unexpected"})
+        for reason, operation in (("package", "runtime-musl-build"), ("inventory_notice", "inventory-owner"),
+                                  ("python_value", "update-metadata"), ("build_identity", "client-build")):
+            message = {"reason": reason, "operation": operation}
+            output = "MORPHEUS_APPIMAGE_QA_FAILURE " + json.dumps(message)
+            self.assertEqual(target.child_failure(output).facts(), message)
+
     def test_update_child_reports_only_allowed_input_categories(self):
         line = 'MORPHEUS_APPIMAGE_QA_FAILURE {"reason":"command_http_forbidden","operation":"download-linuxdeploy"}'
         self.assertEqual(target.child_failure(line).facts(),
