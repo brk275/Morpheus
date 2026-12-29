@@ -1328,29 +1328,27 @@ impl MediaPool {
                 identity,
                 publication_id,
                 kind,
-            } => {
-                match self.identity_map.get(&identity).cloned() {
-                    Some(member_id) => {
-                        self.remove_track(
-                            &member_id,
-                            kind,
-                            connection_key,
-                            generation,
-                            &publication_id,
-                        );
-                    }
-                    None => {
-                        if let Some(pending) = self.pending_tracks.get_mut(&identity) {
-                            pending.retain(|(pending_kind, pooled)| {
-                                *pending_kind != kind
-                                    || pooled.connection_key != connection_key
-                                    || pooled.generation != generation
-                                    || pooled.publication_id != publication_id
-                            });
-                        }
+            } => match self.identity_map.get(&identity).cloned() {
+                Some(member_id) => {
+                    self.remove_track(
+                        &member_id,
+                        kind,
+                        connection_key,
+                        generation,
+                        &publication_id,
+                    );
+                }
+                None => {
+                    if let Some(pending) = self.pending_tracks.get_mut(&identity) {
+                        pending.retain(|(pending_kind, pooled)| {
+                            *pending_kind != kind
+                                || pooled.connection_key != connection_key
+                                || pooled.generation != generation
+                                || pooled.publication_id != publication_id
+                        });
                     }
                 }
-            }
+            },
             ConnectionEvent::TrackMuted { identity, kind } => self.muted(&identity, kind, true),
             ConnectionEvent::TrackUnmuted { identity, kind } => self.muted(&identity, kind, false),
             ConnectionEvent::ActiveSpeakers { speakers } => {
