@@ -48,7 +48,7 @@ DOWNLOAD_FAILED = "The update could not be downloaded and verified."
 IDLE = "Check for a signed application update."
 FOOTER = b"\nMORPHEUS-APPIMAGE-METADATA-V1\n"
 MAX_IMAGE = 512 * 1024 * 1024
-FAILURES = frozenset(("acceptance", "command_failed", "command_deadline", "ui_deadline", "ui_action",
+FAILURES = frozenset(("update_disabled", "acceptance", "command_failed", "command_deadline", "ui_deadline", "ui_action",
                       "log_scan", "cohort_mismatch", "artifact_identity", "case_evidence"))
 OPERATIONS = frozenset(("command", "source_revision", "source_export", "signer_version", "key_generation",
                         "signing", "openssl", "certificate_install", "certificate_refresh", "certificate_remove",
@@ -103,6 +103,7 @@ FAILURES |= BUILD_REASONS
 OPERATIONS |= BUILD_COMMANDS
 SELECTORS = {
     "Open interactive preview without signing in": "preview", "Open settings": "settings",
+    "Appearance": "appearance",
     "Check for updates": "check", "Download update": "download", "Discard update": "discard",
     "Restart to update": "restart", STATUS_PREFIX + AVAILABLE: "available_status",
     STATUS_PREFIX + STAGED: "staged_status", STATUS_PREFIX + DOWNLOAD_FAILED: "download_error_status",
@@ -155,7 +156,7 @@ def operation_code(args):
         return "package_build"
     if name == "openssl":
         return "openssl"
-    if name == "gdbus":
+    if name in ("gdbus", "dbus-update-activation-environment"):
         return "accessibility"
     if name == "morpheus-app":
         return "metadata"
@@ -622,12 +623,41 @@ class NativeUI:
             raise QAError("ui_action", selector=selector_code(expected))
         return pid
 
+    def reveal_updates(self):
+        # Slint can omit clipped controls from the accessibility tree. Wheel
+        # over the mounted Settings viewport in this case's private Xvfb.
+        # The update rows are just above About, so scroll all the way down
+        # to expose the status and restart controls together.
+        heading, _ = self.wait("Appearance")
+        try:
+            left, top, width, height = heading.queryComponent().getExtents(self.api.XY_SCREEN)
+            x, y = left + width // 2, top + height // 2
+            if width <= 0 or height <= 0 or not (0 <= x < 1440 and 0 <= y < 1000):
+                raise QAError("ui_action", selector="appearance")
+            for _ in range(32):
+                for _ in range(16):
+                    self.api.Registry.generateMouseEvent(x, y, "b5c")
+                time.sleep(0.05)
+        except (NotImplementedError, self.transient_error):
+            raise QAError("ui_action", selector="appearance") from None
+
     def settings(self, previous_pid=None):
         self.previous_pid = previous_pid
         # Use the same observed preview button for the PID check and the action.
         self.click("Open interactive preview without signing in", previous_pid=previous_pid)
         self.click("Open settings")
-        return self.wait("Check for updates", enabled=True)[1]
+        self.reveal_updates()
+        try:
+            return self.wait("Check for updates", enabled=True)[1]
+        except QAError as failure:
+            if failure.reason == "ui_deadline":
+                try:
+                    disabled = self.find("Check for updates", False)
+                except (LookupError, self.transient_error):
+                    disabled = None
+                if disabled and disabled[1] == self.bound_pid:
+                    raise QAError("update_disabled", selector="check") from None
+            raise
 
 
 def ui_case(plan_path):
@@ -641,6 +671,9 @@ def ui_case(plan_path):
     require(case in CASES and sha256(installed) == plan["old_hash"])
     root = external_path(plan_path.parent)
     commands = Commands(root / "driver")
+    # The private bus starts before Xvfb. Its activated AT-SPI registry
+    # needs this case's display and cookie path to deliver wheel events.
+    commands.run(["/usr/bin/dbus-update-activation-environment", "DISPLAY", "XAUTHORITY"], seconds=20)
     for setting in ("IsEnabled", "ScreenReaderEnabled"):
         commands.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus",
                       "--method", "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", setting, "<true>"], seconds=20)
@@ -733,7 +766,8 @@ def execute(args):
     for name in ("CARGO_PACKAGER_SIGN_PRIVATE_KEY", "CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD", "MORPHEUS_UPDATE_FEED",
                  "MORPHEUS_UPDATE_PUBLIC_KEY", "SSL_CERT_FILE", "SSL_CERT_DIR", "LD_PRELOAD"):
         require(name not in os.environ)
-    for command in ("cargo", "git", "openssl", "gdbus", "/usr/bin/xvfb-run", "/usr/bin/dbus-run-session", args.gitleaks):
+    for command in ("cargo", "git", "openssl", "gdbus", "/usr/bin/dbus-update-activation-environment",
+                    "/usr/bin/xvfb-run", "/usr/bin/dbus-run-session", args.gitleaks):
         require(shutil.which(command))
     target = Path(args.target_dir).resolve()
     target.mkdir(parents=True, exist_ok=True)

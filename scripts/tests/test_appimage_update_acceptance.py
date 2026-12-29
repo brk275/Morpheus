@@ -364,27 +364,41 @@ class AppImageAcceptanceTests(unittest.TestCase):
     def test_restarted_settings_uses_only_the_new_preview_and_one_process(self):
         ui = self.native_ui()
         old, fresh, settings, check = [self.ui_node("", button=True) for _ in range(4)]
-        with mock.patch.object(ui, "find", side_effect=[(old, 10), (fresh, 11), (settings, 11), (check, 11)]) as find, \
+        heading = self.ui_node("Appearance")
+        heading.queryComponent.return_value.getExtents.return_value = (400, 200, 200, 40)
+        with mock.patch.object(ui, "find", side_effect=[(old, 10), (fresh, 11), (settings, 11), (heading, 11), (check, 11)]) as find, \
                 mock.patch.object(target.time, "sleep"):
             self.assertEqual(ui.settings(previous_pid=10), 11)
             self.assertEqual(ui.previous_pid, 10)
         self.assertEqual(find.call_args_list, [
             mock.call("Open interactive preview without signing in", True),
             mock.call("Open interactive preview without signing in", True),
-            mock.call("Open settings", True), mock.call("Check for updates", True)])
+            mock.call("Open settings", True), mock.call("Appearance", None),
+            mock.call("Check for updates", True)])
+        ui.api.Registry.generateMouseEvent.assert_called_with(500, 220, "b5c")
         old.queryAction.assert_not_called()
         fresh.queryAction.return_value.doAction.assert_called_once_with(0)
         settings.queryAction.return_value.doAction.assert_called_once_with(0)
         check.queryAction.assert_not_called()
 
+    def test_settings_scroll_rejects_offscreen_heading(self):
+        ui = self.native_ui()
+        heading = self.ui_node("Appearance")
+        heading.queryComponent.return_value.getExtents.return_value = (0, -500, 200, 40)
+        with mock.patch.object(ui, "find", return_value=(heading, 10)), self.assertRaises(target.QAError) as failure:
+            ui.reveal_updates()
+        self.assertEqual(failure.exception.facts(), {"reason": "ui_action", "selector": "appearance"})
+        ui.api.Registry.generateMouseEvent.assert_not_called()
+
     def test_mixed_process_evidence_is_rejected_before_unrelated_action_or_status(self):
         for previous, first in ((None, 10), (10, 11)):
-            for changed_step in range(1, 5):
+            for changed_step in range(1, 6):
                 with self.subTest(previous=previous, changed_step=changed_step):
                     ui = self.native_ui()
-                    nodes = [self.ui_node("", button=True) for _ in range(5)]
+                    nodes = [self.ui_node("", button=True) for _ in range(6)]
+                    nodes[2].queryComponent.return_value.getExtents.return_value = (400, 200, 200, 40)
                     observations = [(node, 12 if i == changed_step else first) for i, node in enumerate(nodes)]
-                    with mock.patch.object(ui, "find", side_effect=observations), self.assertRaises(target.QAError) as failure:
+                    with mock.patch.object(ui, "find", side_effect=observations), mock.patch.object(target.time, "sleep"), self.assertRaises(target.QAError) as failure:
                         ui.settings(previous_pid=previous)
                         ui.click("Check for updates")
                         ui.wait(target.STATUS_PREFIX + target.AVAILABLE)
