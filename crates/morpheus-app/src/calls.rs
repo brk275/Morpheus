@@ -930,6 +930,7 @@ impl Shared {
             self.video.send_replace(VideoUpdate::Clear { token: 0 });
             self.local_video.send_replace(LocalVideoStatus::default());
             self.roster.send_replace(RosterUpdate {
+                pending_updates: false,
                 token: 0,
                 members: Vec::new(),
             });
@@ -949,6 +950,7 @@ impl CallController {
         let (status, _) = watch::channel(CallStatus::Idle);
         let (video, _) = watch::channel(VideoUpdate::Clear { token: 0 });
         let (roster, _) = watch::channel(RosterUpdate {
+            pending_updates: false,
             token: 0,
             members: Vec::new(),
         });
@@ -1682,6 +1684,7 @@ impl CallController {
                 .store(token, Ordering::SeqCst);
             self.shared.video.send_replace(VideoUpdate::Clear { token });
             self.shared.roster.send_replace(RosterUpdate {
+                pending_updates: false,
                 token,
                 members: Vec::new(),
             });
@@ -3206,6 +3209,7 @@ impl CallWorker {
             .video
             .send_replace(VideoUpdate::Clear { token: generation });
         self.shared.roster.send_replace(RosterUpdate {
+            pending_updates: false,
             token: generation,
             members: Vec::new(),
         });
@@ -4351,6 +4355,7 @@ mod tests {
         let (status, _) = watch::channel(CallStatus::Idle);
         let (video, _) = watch::channel(VideoUpdate::Clear { token: 5 });
         let (roster, _) = watch::channel(RosterUpdate {
+            pending_updates: false,
             token: 5,
             members: Vec::new(),
         });
@@ -4405,6 +4410,7 @@ mod tests {
             ..LocalVideoStatus::default()
         });
         shared.roster.send_replace(RosterUpdate {
+            pending_updates: false,
             token: 5,
             members: Vec::new(),
         });
@@ -4459,6 +4465,7 @@ mod tests {
         let (status, _) = watch::channel(CallStatus::Idle);
         let (video, _) = watch::channel(VideoUpdate::Clear { token: 5 });
         let (roster, _) = watch::channel(RosterUpdate {
+            pending_updates: false,
             token: 5,
             members: Vec::new(),
         });

@@ -245,6 +245,14 @@ impl StickyEvents {
         self.inner.state.lock().unwrap().map.live(now_ms()).collect()
     }
 
+    /// Whether live encrypted sticky updates still await decryption.
+    /// Their contents are unknown. Never infer a participant or trust from this.
+    pub fn has_pending_decryption(&self) -> bool {
+        let state = self.inner.state.lock().unwrap();
+        let now = now_ms();
+        state.pending.iter().any(|event| event.meta.expires_at > now)
+    }
+
     /// Subscribe to the changes of the map.
     ///
     /// A subscriber that falls behind receives a
@@ -645,6 +653,18 @@ mod tests {
         assert_eq!(key.sticky_key, "slot");
         assert!(sticky.live().is_empty());
         assert_let!(Err(TryRecvError::Empty) = subscriber.try_recv());
+    }
+
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_pending_decryption_only_reports_live_room_updates() {
+        let sticky = StickyEvents::new(room_id!("!room:localhost").to_owned());
+        sticky.park(vec![pending(Some("expired"), 1)]);
+        assert!(!sticky.has_pending_decryption());
+        sticky.park(vec![pending(Some("live"), now_ms() + 60_000)]);
+        assert!(sticky.has_pending_decryption());
+        sticky.clear();
+        assert!(!sticky.has_pending_decryption());
     }
 
     #[cfg(feature = "e2e-encryption")]

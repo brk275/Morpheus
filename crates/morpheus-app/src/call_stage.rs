@@ -19,6 +19,7 @@ pub use presenter::bind;
 /// authority is revoked. Capture and the call controller clean up separately.
 pub(crate) fn clear_private_presentation(ui: &AppWindow) {
     clear_stage(ui);
+    ui.set_native_call_pending_updates(false);
     if ui.get_native_call_participants().row_count() > 0 {
         ui.set_native_call_participants(ModelRc::new(VecModel::from(
             Vec::<CallParticipantItem>::new(),

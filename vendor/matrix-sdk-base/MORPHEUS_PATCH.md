@@ -41,6 +41,8 @@ and does not expose `EncryptionInfo` in its final item.
   pending allocation under the same lock as receipt ingestion, before another
   await. This preserves generation and redaction checks and keeps a cancelled
   retry from leaving an already delivered receipt charged to the pending cap.
+  A read-only flag reports unexpired pending ciphertext for the call stage.
+  It never identifies a sender or counts an unresolved event as a member.
   Tests cover cancellation, exact capacity, leave, replay and eviction.
 - `response_processors/room/msc4186/extensions.rs`: collect both timeline and
   extension receipts after the joined room state has been saved. Queue only

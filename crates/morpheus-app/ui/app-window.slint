@@ -4311,6 +4311,7 @@ export component AppWindow inherits Window {
     callback native-call-stage-presented(bool);
     // Rust-internal: the stage presenter forgets an emptied account's stage.
     callback reset-native-call-stage();
+    in-out property <bool> native-call-pending-updates;
     in-out property <[CallParticipantItem]> native-call-participants;
     in-out property <[CallCaptureSourceItem]> native-capture-sources;
     in-out property <bool> native-capture-source-loading: false;
@@ -11344,6 +11345,7 @@ export component AppWindow inherits Window {
                         pages: root.native-call-pages;
                         tile-count: root.native-call-tile-count;
                         media-degraded: root.native-call-media-degraded;
+                        pending-updates: root.native-call-pending-updates;
                         participants: root.native-call-participants;
                         call-connected: root.call-connected;
                         calls-enabled: root.native-call-enabled;

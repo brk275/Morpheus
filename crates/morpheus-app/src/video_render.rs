@@ -217,6 +217,7 @@ impl VideoUpdate {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RosterUpdate {
+    pub pending_updates: bool,
     pub token: u64,
     pub members: Vec<ParticipantInfo>,
 }
@@ -366,16 +367,24 @@ fn publish_roster(
     updates: &watch::Sender<RosterUpdate>,
     token: u64,
     members: Vec<ParticipantInfo>,
+    pending_updates: bool,
     active_token: &AtomicU64,
 ) {
     if active_token.load(Ordering::SeqCst) != token {
         return;
     }
     updates.send_if_modified(|current| {
-        if current.token == token && current.members == members {
+        if current.token == token
+            && current.members == members
+            && current.pending_updates == pending_updates
+        {
             false
         } else {
-            *current = RosterUpdate { token, members };
+            *current = RosterUpdate {
+                token,
+                members,
+                pending_updates,
+            };
             true
         }
     });
@@ -384,6 +393,9 @@ fn publish_roster(
 /// The call operations the stage needs, kept narrow so the stage's
 /// bookkeeping does not depend on a live call.
 trait StageMedia {
+    fn pending_updates(&self) -> bool {
+        false
+    }
     fn participants(&self) -> Vec<ParticipantInfo>;
     fn track(&self, key: &TileKey) -> Option<Arc<dyn RemoteTrackHandle>>;
     fn constrain(&self, key: &TileKey, constraints: MediaConstraints);
@@ -396,6 +408,13 @@ struct CallMedia<'a> {
 }
 
 impl StageMedia for CallMedia<'_> {
+    fn pending_updates(&self) -> bool {
+        matrix_sdk::ruma::RoomId::parse(self.room_id)
+            .ok()
+            .and_then(|id| self.rtc.client().get_room(&id))
+            .is_some_and(|room| room.sticky_events().has_pending_decryption())
+    }
+
     fn participants(&self) -> Vec<ParticipantInfo> {
         self.rtc.participants(self.room_id).unwrap_or_default()
     }
@@ -504,6 +523,7 @@ impl<M: StageMedia> Stage<M> {
             roster_updates,
             self.token,
             self.participants.clone(),
+            self.media.pending_updates(),
             active_token,
         );
     }
@@ -1317,6 +1337,23 @@ mod tests {
 
     use super::*;
     use morpheus_rtc::{I420Buffer, ParticipantStreamInfo};
+
+    #[test]
+    fn pending_updates_follow_the_current_join_without_adding_members() {
+        let active = AtomicU64::new(2);
+        let (tx, rx) = watch::channel(RosterUpdate {
+            token: 2,
+            members: Vec::new(),
+            pending_updates: false,
+        });
+        publish_roster(&tx, 2, Vec::new(), true, &active);
+        assert!(rx.borrow().pending_updates);
+        assert!(rx.borrow().members.is_empty());
+        publish_roster(&tx, 1, Vec::new(), false, &active);
+        assert!(rx.borrow().pending_updates);
+        publish_roster(&tx, 2, Vec::new(), false, &active);
+        assert!(!rx.borrow().pending_updates);
+    }
 
     fn padded_frame(rotation: VideoRotation) -> VideoFrame {
         VideoFrame {
