@@ -468,6 +468,7 @@ impl NodeWrapper<'_> {
                 | Role::PhoneNumberInput
                 | Role::UrlInput
         ) || node.is_read_only_or_disabled()
+            || node.is_hidden()
             || !node.data().supports_action(Action::SetValue)
             || filter(node) != FilterResult::Include
         {

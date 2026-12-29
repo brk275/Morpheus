@@ -497,6 +497,16 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            cargo test --locked -p accesskit_atspi_common --lib adapter::tests::editable_text_ | tee "$RUNNER_TEMP/morpheus-editable-tests.txt"
+            for case_name in \
+              editable_text_dispatches_unicode_and_password_without_readable_value \
+              editable_text_rechecks_live_capability_visibility_and_enabled_state \
+              editable_text_rejects_a_focused_input_under_a_hidden_window \
+              editable_text_refuses_oversized_and_defunct_requests_without_dispatch; do
+              grep -Fqx -- "test adapter::tests::$case_name ... ok" "$RUNNER_TEMP/morpheus-editable-tests.txt"
+            done
+          fi
           rtc_retained_event_tests=(
             held_events::tests::buffered_events_reach_one_first_subscriber_and_later_subscribers_start_fresh
             held_events::tests::retained_receiver_preserves_original_lag_instead_of_resubscribing

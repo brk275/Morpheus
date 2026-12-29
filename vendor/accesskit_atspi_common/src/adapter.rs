@@ -1117,6 +1117,30 @@ mod tests {
     }
 
     #[test]
+    fn editable_text_rejects_a_focused_input_under_a_hidden_window() {
+        let (mut adapter, requests, _) = editable_adapter(editable_input(Role::TextInput));
+        let root = adapter.platform_node(adapter.root_id());
+        let node = adapter.platform_node(root.child_at_index(0).unwrap().unwrap());
+        adapter.update_window_focus_state(true);
+        let mut parent = with_children(Role::Window, &[LocalNodeId(1)]);
+        parent.set_hidden();
+        let mut hidden = update(vec![(LocalNodeId(0), parent)]);
+        hidden.focus = LocalNodeId(1);
+        adapter.update(hidden);
+        assert!(
+            !node
+                .interfaces()
+                .unwrap()
+                .contains(atspi_common::Interface::EditableText)
+        );
+        assert!(matches!(
+            node.set_text_contents("Synthetic"),
+            Err(crate::Error::UnsupportedInterface)
+        ));
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn editable_text_refuses_oversized_and_defunct_requests_without_dispatch() {
         let (mut adapter, requests, _) = editable_adapter(editable_input(Role::TextInput));
         let root_node = adapter.platform_node(adapter.root_id());
