@@ -20,6 +20,7 @@ class NativeInputs(unittest.TestCase):
             self.assertEqual(item["url"], native.client.R.BASE_URL + name)
             self.assertEqual((item["expected_sha256"], item["maximum"]), (digest, limit))
         patch = inputs["download-pipewire-patch"]
+        self.assertEqual(patch["url"], f"https://github.com/PipeWire/pipewire/commit/{native.client.R.COMMIT}.patch")
         self.assertEqual(patch["expected_sha256"], native.client.R.UPSTREAM_PATCH_SHA256)
         self.assertEqual((patch["expected_size"], patch["maximum"]), (2181, 32768))
 

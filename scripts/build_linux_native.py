@@ -75,7 +75,7 @@ def fetch_inputs(runner, prefix, environment):
 
     archives = {key: fetch(key, client.R.BASE_URL + name, digest, maximum)
                 for key, (name, digest, maximum) in client.R.ARCHIVES.items()}
-    patch = fetch("patch", "https://api.github.com/repos/PipeWire/pipewire/commits/" + client.R.COMMIT,
+    patch = fetch("patch", f"https://github.com/PipeWire/pipewire/commit/{client.R.COMMIT}.patch",
                   client.R.UPSTREAM_PATCH_SHA256, 32768, 2181)
     return archives, patch
 

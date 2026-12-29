@@ -492,8 +492,10 @@ class DownloadAndEnvironmentTests(unittest.TestCase):
         with mock.patch.object(P, "download", return_value=b"asset") as downloaded:
             P.download_inputs(runner, Path("/private"), {})
         self.assertEqual(len(downloaded.call_args_list), 6)
-        self.assertEqual(downloaded.call_args_list[-1].kwargs["url"],
-                         "https://api.github.com" + M.PIPEWIRE_PATCH_API_PATH)
+        patch = downloaded.call_args_list[-1].kwargs
+        self.assertEqual(patch["url"], f"https://github.com/PipeWire/pipewire/commit/{P.client.R.COMMIT}.patch")
+        self.assertEqual(patch["expected_sha256"], M.PIPEWIRE_PATCH_SHA256)
+        self.assertEqual((patch["expected_size"], patch["maximum"]), (2181, 32768))
         self.assertEqual([call.kwargs["url"] for call in downloaded.call_args_list[:2]], list(api_urls[:2]))
         self.assertFalse(any("/AppImage/type2-runtime/releases/assets/" in call.kwargs["url"]
                              for call in downloaded.call_args_list))
