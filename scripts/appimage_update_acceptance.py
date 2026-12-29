@@ -245,7 +245,14 @@ class Commands:
             try:
                 result = wait_owned(process, timeout)
             except subprocess.TimeoutExpired:
-                raise QAError("command_deadline", operation=operation) from None
+                selector = None
+                if operation == "ui_case":
+                    with log.open("rb") as source:
+                        source.seek(max(0, log.stat().st_size - 65536))
+                        for line in source.read().decode(errors="replace").splitlines():
+                            if line.startswith("MORPHEUS_UPDATE_WAIT "):
+                                selector = line.removeprefix("MORPHEUS_UPDATE_WAIT ")
+                raise QAError("command_deadline", operation=operation, selector=selector) from None
         finally:
             stop_owned(process)
         if result != 0:
@@ -473,21 +480,41 @@ class NativeUI:
         self.api = pyatspi
         self.transient_error = GLib.Error
         self.nonce = nonce.encode()
+        self.bound_pid = None
         pyatspi.setTimeout(1500, 1500)
 
-    def owned(self, application):
+    def owned_pid(self, application):
         try:
             pid = application.get_process_id()
+            if type(pid) is not int or pid <= 0:
+                return None
             values = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-            return b"MORPHEUS_UPDATE_ACCEPTANCE_NONCE=" + self.nonce in values
+            if b"MORPHEUS_UPDATE_ACCEPTANCE_NONCE=" + self.nonce in values:
+                return pid
         except (OSError, AttributeError, self.transient_error):
-            return False
+            pass
+        return None
+
+    @staticmethod
+    def children(node):
+        # pyatspi iteration can silently truncate an inaccessible subtree.
+        count = node.get_child_count()
+        if count < 0:
+            raise LookupError()
+        require(count <= 5000)
+        for index in range(count):
+            child = node.get_child_at_index(index)
+            if child is None:
+                raise LookupError()
+            yield child
 
     def find(self, expected, enabled=None):
         matches = []
+        incomplete = False
         desktop = self.api.Registry.getDesktop(0)
-        for application in desktop:
-            if not self.owned(application):
+        for application in self.children(desktop):
+            pid = self.owned_pid(application)
+            if pid is None:
                 continue
             pending, count = [application], 0
             while pending:
@@ -496,38 +523,54 @@ class NativeUI:
                 require(count <= 5000)
                 try:
                     node.clearCache()
-                    texts = [node.name]
-                    with contextlib.suppress(NotImplementedError):
-                        texts.append(node.queryText().getText(0, -1))
-                    if expected in texts:
-                        active = node.getState().contains(self.api.STATE_ENABLED)
-                        if enabled is None or active == enabled:
-                            matches.append((node, application.get_process_id()))
-                    pending.extend(list(node))
+                    matched = node.name == expected
+                    if enabled is not None:
+                        # Only actions and button-state checks supply enabled.
+                        # The visible caption alone is not an actionable control.
+                        matched = matched and node.getRole() == self.api.ROLE_PUSH_BUTTON
+                    elif not matched and node.getRole() in (self.api.ROLE_TEXT, self.api.ROLE_LABEL, self.api.ROLE_ENTRY):
+                        with contextlib.suppress(NotImplementedError):
+                            matched = node.queryText().getText(0, -1) == expected
+                    if matched:
+                        active = enabled is None or node.getState().contains(self.api.STATE_ENABLED) == enabled
+                        matches.append((node, application, pid, active))
+                    pending.extend(self.children(node))
                 except (LookupError, self.transient_error):
-                    continue  # An app can leave AT-SPI while restarting.
+                    incomplete = True
+        # Never use enabled state to choose one of two identically named buttons.
         require(len(matches) <= 1)
-        return matches[0] if matches else None
+        if incomplete or not matches:
+            return None
+        node, application, pid, active = matches[0]
+        if not active or self.owned_pid(application) != pid:
+            return None
+        return node, pid
 
     def wait(self, expected, *, enabled=None, seconds=150, previous_pid=None):
+        print("MORPHEUS_UPDATE_WAIT " + selector_code(expected), flush=True)
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            found = self.find(expected, enabled)
+            try:
+                found = self.find(expected, enabled)
+            except (LookupError, self.transient_error):
+                found = None
             if found and (previous_pid is None or found[1] != previous_pid):
+                require(self.bound_pid is None or self.bound_pid == found[1], "case_evidence")
+                self.bound_pid = found[1]
                 return found
             time.sleep(0.1)
         raise QAError("ui_deadline", selector=selector_code(expected))
 
-    def click(self, expected):
-        node, pid = self.wait(expected, enabled=True)
+    def click(self, expected, *, previous_pid=None):
+        node, pid = self.wait(expected, enabled=True, previous_pid=previous_pid)
         action = node.queryAction()
         if not (action.nActions > 0 and action.doAction(0)):
             raise QAError("ui_action", selector=selector_code(expected))
         return pid
 
     def settings(self, previous_pid=None):
-        self.wait("Open interactive preview without signing in", previous_pid=previous_pid)
-        self.click("Open interactive preview without signing in")
+        # Use the same observed preview button for the PID check and the action.
+        self.click("Open interactive preview without signing in", previous_pid=previous_pid)
         self.click("Open settings")
         return self.wait("Check for updates", enabled=True)[1]
 
@@ -586,7 +629,7 @@ def ui_case(plan_path):
                 require(not list(Path(env["TMPDIR"]).glob("morpheus-verified-update-*")))
             else:
                 ui.click("Restart to update")
-                ui.settings(previous_pid=original_pid)
+                NativeUI(plan["nonce"]).settings(previous_pid=original_pid)
                 if case == "upgrade":
                     observed = json.loads(journal.read_text())
                     require(observed["phase"] == "Committed" and observed["new_hash"] == plan["new_hash"]
@@ -617,8 +660,11 @@ def run_case(commands, case, old, new, signature, feed, target_version):
     # Xvfb, D-Bus and their clients live in the same PID namespace, so AT-SPI's
     # process identifiers refer to the same /proc seen by the UI driver.
     child_env = commands.env | {"TMPDIR": str(private_directory(root / "tmp"))}
-    args = namespace_command(["/usr/bin/xvfb-run", "-a", "--server-args=-screen 0 1440x1000x24",
-                              "/usr/bin/dbus-run-session", "--", "/usr/bin/python3", str(Path(__file__).resolve()),
+    # Keep xvfb-run out of PID 1. X servers can skip the SIGUSR1 readiness
+    # signal when their parent is init, leaving the wrapper waiting forever.
+    args = namespace_command(["/usr/bin/dbus-run-session", "--", "/usr/bin/xvfb-run",
+                              "-a", "--server-args=-screen 0 1440x1000x24",
+                              "/usr/bin/python3", str(Path(__file__).resolve()),
                               "--ui-case", str(root / "plan.json")], root / "namespace", child_env)
     commands.run(args, seconds=420)
     result = json.loads((root / "result.json").read_text())
