@@ -24,7 +24,7 @@ import element_process_namespace as containment
 from package_revision import MAX_EXPORT_BYTES, SourceRevisionError, expected_revision, valid_revision
 
 
-PIPEWIRE_PATCH_API_PATH = "/repos/PipeWire/pipewire/commits/800a25a01f99156d7d954f4d7fe1b0a6cf8ae7e3"
+PIPEWIRE_PATCH_URL = "https://github.com/PipeWire/pipewire/commit/800a25a01f99156d7d954f4d7fe1b0a6cf8ae7e3.patch"
 PIPEWIRE_PATCH_SHA256 = "d46d38c905bf18e82515ade96fb4a8ab3fbd62fd0784b92655b21266de343584"
 
 
@@ -297,16 +297,16 @@ def download_package_input(runner, *, url, maximum, root, environment,
         api_asset = api_host and re.fullmatch(
             r"/repos/(?:linuxdeploy/linuxdeploy|linuxdeploy/linuxdeploy-plugin-appimage|"
             r"AppImage/type2-runtime)/releases/assets/[1-9][0-9]{0,19}", parsed.path)
-        api_patch = (api_host and parsed.path == PIPEWIRE_PATCH_API_PATH
-                     and type(maximum) is int and maximum == 32768
-                     and expected_sha256 == PIPEWIRE_PATCH_SHA256
-                     and expected_size in (None, 2181))
+        if stage == "download-pipewire-patch" or url == PIPEWIRE_PATCH_URL:
+            if (stage != "download-pipewire-patch" or url != PIPEWIRE_PATCH_URL
+                    or maximum != 32768 or expected_size != 2181 or expected_sha256 != PIPEWIRE_PATCH_SHA256):
+                raise CommandFailure("input")
         valid_url = (type(url) is str and parsed.scheme == "https"
                      and parsed.username is None and parsed.password is None
                      and parsed.hostname in {"github.com", "api.github.com", "archive.ubuntu.com", "zlib.net"}
                      and parsed.port in (None, 443) and not parsed.fragment and not parsed.query
                      and (parsed.hostname != "zlib.net" or parsed.path == "/fossils/zlib-1.3.2.tar.gz")
-                     and (not api_host or api_asset or api_patch))
+                     and (not api_host or api_asset))
     except (TypeError, ValueError):
         raise CommandFailure("input") from None
     if (not valid_url or type(maximum) is not int
@@ -316,8 +316,7 @@ def download_package_input(runner, *, url, maximum, root, environment,
             or (expected_size is not None and
                 (type(expected_size) is not int or not 1 <= expected_size <= maximum))):
         raise CommandFailure("input")
-    headers = (["--header", "Accept: application/vnd.github.patch"] if api_patch else
-               ["--header", "Accept: application/octet-stream", "--header", "Cache-Control: no-cache"]
+    headers = (["--header", "Accept: application/octet-stream", "--header", "Cache-Control: no-cache"]
                if api_asset else [])
     deadline = time.monotonic() + 125
     transport = {18, 28, 52, 55, 56}
