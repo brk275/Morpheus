@@ -14,8 +14,7 @@
 #![allow(dead_code)] // Platform APIs remain compiled while unsupported installs fail closed.
 
 use std::{
-    fmt,
-    fs,
+    fmt, fs,
     io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::{
