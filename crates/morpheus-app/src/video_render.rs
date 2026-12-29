@@ -277,6 +277,7 @@ pub async fn run_remote_video(
     stage.reload(&roster_updates, active_token);
     stage.replan();
     stage.publish(&updates, active_token);
+    let mut recovery = PendingRecovery::new(Instant::now());
     let mut requests_open = true;
     let mut conversion: Option<ConversionBatch> = None;
 
@@ -316,7 +317,13 @@ pub async fn run_remote_video(
             }
             _ = refresh.tick() => {
                 stage.presenter.cooling.clear();
-                stage.reload(&roster_updates, active_token);
+                if active_token.load(Ordering::SeqCst) != token {
+                    break;
+                }
+                let now = Instant::now();
+                let pending = rtc.pending_call_updates(room_id, recovery.due(now));
+                recovery.observe(now, pending);
+                stage.reload_with_pending(&roster_updates, active_token, pending);
                 stage.replan();
             }
             converted = async { conversion.as_mut().expect("guarded conversion").await }, if conversion.is_some() => {
@@ -360,6 +367,37 @@ pub async fn run_remote_video(
     }
     if active_token.load(Ordering::SeqCst) == token {
         updates.send_replace(VideoUpdate::Clear { token });
+    }
+}
+
+/// The join itself makes the first request. Sync can deliver encrypted
+/// membership later. Use the existing roster clock with no detached worker.
+struct PendingRecovery {
+    next: Instant,
+    remaining: u8,
+}
+
+impl PendingRecovery {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now + Duration::from_secs(10),
+            remaining: 3,
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.remaining > 0 && now >= self.next
+    }
+
+    fn observe(&mut self, now: Instant, pending: bool) {
+        if !pending {
+            // A new episode gets its own budget, but clearing the queue
+            // never shortens the cooldown between requests.
+            self.remaining = 3;
+        } else if self.due(now) {
+            self.remaining -= 1;
+            self.next = now + Duration::from_secs(30);
+        }
     }
 }
 
@@ -409,10 +447,7 @@ struct CallMedia<'a> {
 
 impl StageMedia for CallMedia<'_> {
     fn pending_updates(&self) -> bool {
-        matrix_sdk::ruma::RoomId::parse(self.room_id)
-            .ok()
-            .and_then(|id| self.rtc.client().get_room(&id))
-            .is_some_and(|room| room.sticky_events().has_pending_decryption())
+        self.rtc.pending_call_updates(self.room_id, false)
     }
 
     fn participants(&self) -> Vec<ParticipantInfo> {
@@ -518,12 +553,22 @@ impl<M: StageMedia> Stage<M> {
     }
 
     fn reload(&mut self, roster_updates: &watch::Sender<RosterUpdate>, active_token: &AtomicU64) {
+        let pending = self.media.pending_updates();
+        self.reload_with_pending(roster_updates, active_token, pending);
+    }
+
+    fn reload_with_pending(
+        &mut self,
+        roster_updates: &watch::Sender<RosterUpdate>,
+        active_token: &AtomicU64,
+        pending: bool,
+    ) {
         self.participants = self.media.participants();
         publish_roster(
             roster_updates,
             self.token,
             self.participants.clone(),
-            self.media.pending_updates(),
+            pending,
             active_token,
         );
     }
@@ -1337,6 +1382,27 @@ mod tests {
 
     use super::*;
     use morpheus_rtc::{I420Buffer, ParticipantStreamInfo};
+
+    #[test]
+    fn delayed_membership_recovery_is_bounded_across_queue_flapping() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut retry = PendingRecovery::new(start);
+        assert!(!retry.due(at(9)));
+        retry.observe(at(10), false);
+        for seconds in [20, 50, 80] {
+            assert!(retry.due(at(seconds)));
+            retry.observe(at(seconds), true);
+            assert!(!retry.due(at(seconds + 29)));
+        }
+        assert!(!retry.due(at(500)));
+        retry.observe(at(501), false);
+        assert!(retry.due(at(502)));
+        retry.observe(at(502), true);
+        retry.observe(at(503), false);
+        assert!(!retry.due(at(504)));
+        assert!(retry.due(at(532)));
+    }
 
     #[test]
     fn pending_updates_follow_the_current_join_without_adding_members() {

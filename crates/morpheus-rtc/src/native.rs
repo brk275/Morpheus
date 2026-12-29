@@ -142,6 +142,7 @@ impl CallLease {
 struct ActiveCall {
     call: LiveKitCall,
     lease: CallLease,
+    encrypted_sticky: bool,
     /// Subscribed as soon as the join returns, so a host that starts watching
     /// later still sees an early end or connection-health change.
     events: Option<tokio::sync::broadcast::Receiver<crate::RtcCallEvent>>,
@@ -463,7 +464,9 @@ impl RtcService {
         };
         // Extension-only memberships bypass the timeline decryption handler.
         // Queue one bounded backup pass after a successful encrypted join.
-        if options.interop_mode != InteropMode::RoomState && encryption_state.is_encrypted() {
+        let encrypted_sticky =
+            options.interop_mode != InteropMode::RoomState && encryption_state.is_encrypted();
+        if encrypted_sticky {
             room.recover_pending_sticky_events();
         }
         let info = CallInfo {
@@ -477,6 +480,7 @@ impl RtcService {
         let active = ActiveCall {
             call,
             lease,
+            encrypted_sticky,
             events,
         };
         self.calls.insert(room_id.to_owned(), active);
@@ -490,6 +494,36 @@ impl RtcService {
         active.lease.revoke();
         active.call.leave().await?;
         Ok(())
+    }
+
+    /// Check the current join before consulting its encrypted room. A pending
+    /// update is opaque and does not establish that anyone is in the call.
+    pub fn pending_call_updates(&self, room_id: &str, recover: bool) -> bool {
+        let Some(active) = self.calls.get(room_id) else {
+            return false;
+        };
+        let lease = &active.lease;
+        let user = self.client.user_id().map(|id| id.as_str());
+        let device = self.client.device_id().map(|id| id.as_str());
+        if !active.encrypted_sticky
+            || !lease.is_active()
+            || user != Some(lease.account_user_id.as_str())
+            || device != Some(lease.account_device_id.as_str())
+        {
+            return false;
+        }
+        let Ok(room) = self.ensure_loaded_room(room_id) else {
+            return false;
+        };
+        if room.state() != matrix_sdk::RoomState::Joined
+            || !room.sticky_events().has_pending_decryption()
+        {
+            return false;
+        }
+        if recover {
+            room.recover_pending_sticky_events();
+        }
+        true
     }
 
     pub fn call(&self, room_id: &str) -> Option<&LiveKitCall> {

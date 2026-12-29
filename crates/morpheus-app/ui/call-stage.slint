@@ -507,13 +507,22 @@ export component CallStage inherits Rectangle {
     background: root.palette.elevated;
     border-radius: root.corner * 1.4;
 
+    property <bool> show-key-help: false;
+    changed waiting-keys => { root.show-key-help = false; }
+    Timer {
+        interval: 30000ms;
+        running: root.waiting-keys && !root.show-key-help;
+        triggered => { root.show-key-help = root.waiting-keys; }
+    }
     key-note := Text {
         visible: root.waiting-keys;
         x: root.stage-x;
         y: root.inset;
         width: root.stage-width;
         height: self.preferred-height;
-        text: root.waiting-keys ? "Encrypted updates pending. Some participants may be missing." : "";
+        text: !root.waiting-keys ? "" : root.show-key-help
+            ? "Still waiting for encryption keys. If someone is missing, ask them to leave and rejoin the call."
+            : "Encrypted updates pending. Some participants may be missing.";
         color: root.palette.ink;
         font-size: 12px * root.text-scale;
         horizontal-alignment: center;
