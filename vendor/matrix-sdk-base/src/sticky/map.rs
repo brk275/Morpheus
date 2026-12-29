@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
+// Modified by Morpheus. See MORPHEUS_PATCH.md in the matrix-sdk-base crate.
 //! The in-memory, per-room map of sticky events (the "ephemeral map" of
 //! [MSC4354]).
 //!
@@ -145,8 +145,9 @@ impl EphemeralMap {
     ) -> StickyEventsUpdate {
         let mut update = StickyEventsUpdate::default();
 
+        let mut expired = Vec::new();
         for candidate in candidates {
-            match self.insert(now, candidate) {
+            match self.insert(now, candidate, &mut expired) {
                 Some(Change::Added(event)) => update.added.push(event),
                 Some(Change::Updated(event)) => update.updated.push(event),
                 Some(Change::Removed(key)) => update.removed.push((key, RemovalReason::Replaced)),
@@ -154,11 +155,28 @@ impl EphemeralMap {
             }
         }
 
+        // Insertion can consume the expiry task's only record of a removal.
+        // A later addition or explicit removal in this batch takes precedence.
+        if !expired.is_empty() {
+            let replaced: std::collections::HashSet<_> =
+                update.removed.iter().map(|(key, _)| key.clone()).collect();
+            for key in expired {
+                let live = self.entries.get(&key).is_some_and(|value| value.is_live(now));
+                if !live && !replaced.contains(&key) {
+                    update.removed.push((key, RemovalReason::Expired));
+                }
+            }
+        }
         update
     }
 
     /// Insert a single candidate, returning the visible change, if any.
-    fn insert(&mut self, now: u64, candidate: Candidate) -> Option<Change> {
+    fn insert(
+        &mut self,
+        now: u64,
+        candidate: Candidate,
+        expired: &mut Vec<StickyKey>,
+    ) -> Option<Change> {
         if candidate.expires_at <= now {
             return None;
         }
@@ -179,13 +197,16 @@ impl EphemeralMap {
                     return None;
                 }
 
+                if is_tombstone && !current.is_tombstone && !current.is_live(now) {
+                    expired.push(key.clone());
+                }
                 current.is_live(now)
             }
 
             None => {
                 if self.entries.len() >= MAX_ENTRIES {
                     // Make room by dropping what has expired before giving up.
-                    self.evict_expired(now);
+                    expired.extend(self.evict_expired(now));
 
                     if self.entries.len() >= MAX_ENTRIES {
                         warn!(
@@ -267,12 +288,24 @@ impl EphemeralMap {
         removed
     }
 
-    /// Drop every entry, returning the keys whose live value disappeared.
-    pub fn clear(&mut self, now: u64) -> Vec<StickyKey> {
+    /// Report a removal for each visible entry, including expiries whose
+    /// notification would otherwise be lost when we discard the heap.
+    pub fn clear(&mut self, now: u64) -> Vec<(StickyKey, RemovalReason)> {
         self.expiry_heap.clear();
         self.next_seq = 0;
 
-        self.entries.drain().filter(|(_, value)| value.is_live(now)).map(|(key, _)| key).collect()
+        self.entries
+            .drain()
+            .filter(|(_, value)| !value.is_tombstone)
+            .map(|(key, value)| {
+                let reason = if value.expires_at <= now {
+                    RemovalReason::Expired
+                } else {
+                    RemovalReason::RoomLeft
+                };
+                (key, reason)
+            })
+            .collect()
     }
 
     fn event(&self, key: &StickyKey) -> Option<StickyEvent> {
@@ -438,6 +471,14 @@ mod tests {
 
         // The tombstone stays in the map until it expires, though.
         assert_eq!(map.len(), 1);
+
+        // A winning tombstone can overtake the expiry worker.
+        let k = key("late");
+        map.apply(0, [candidate(k.clone(), &owned_event_id!("$c:localhost"), 100, 100)]);
+        let update =
+            map.apply(100, [tombstone(k.clone(), &owned_event_id!("$d:localhost"), 200, 200)]);
+        assert_eq!(update.removed, vec![(k, RemovalReason::Expired)]);
+        assert!(map.evict_expired(1000).is_empty());
     }
 
     #[test]
@@ -525,9 +566,29 @@ mod tests {
             ],
         );
 
-        assert_eq!(map.clear(0), vec![key("1")]);
+        assert_eq!(map.clear(0), vec![(key("1"), RemovalReason::RoomLeft)]);
         assert_eq!(map.len(), 0);
         assert_eq!(map.next_expiry(), None);
+    }
+
+    #[test]
+    fn test_clear_preserves_expiry_before_worker_runs() {
+        let mut map = EphemeralMap::default();
+        map.apply(
+            0,
+            [
+                candidate(key("due"), &owned_event_id!("$a:localhost"), 100, 100),
+                candidate(key("live"), &owned_event_id!("$b:localhost"), 101, 101),
+                tombstone(key("gone"), &owned_event_id!("$c:localhost"), 100, 100),
+            ],
+        );
+
+        let removed = map.clear(100);
+        assert_eq!(removed.len(), 2);
+        assert!(removed.contains(&(key("due"), RemovalReason::Expired)));
+        assert!(removed.contains(&(key("live"), RemovalReason::RoomLeft)));
+        assert!(map.evict_expired(101).is_empty());
+        assert!(map.clear(101).is_empty());
     }
 
     #[test]
@@ -558,5 +619,32 @@ mod tests {
         let update = map
             .apply(1000, [candidate(key("extra"), &owned_event_id!("$c:localhost"), 2000, 2000)]);
         assert_eq!(update.added.len(), 1);
+        assert_eq!(update.removed.len(), MAX_ENTRIES);
+        assert!(update.removed.iter().all(|(_, reason)| *reason == RemovalReason::Expired));
+        assert!(map.evict_expired(1000).is_empty());
+
+        // A tombstone for a new key is invisible. Eviction must still wake
+        // listeners, except for keys re-added or explicitly removed below.
+        let mut map = EphemeralMap::default();
+        map.apply(
+            0,
+            (0..MAX_ENTRIES).map(|i| {
+                candidate(key(&i.to_string()), &owned_event_id!("$a:localhost"), 100, 100)
+            }),
+        );
+        let update = map.apply(
+            100,
+            [
+                tombstone(key("extra"), &owned_event_id!("$b:localhost"), 200, 200),
+                candidate(key("0"), &owned_event_id!("$c:localhost"), 200, 200),
+                candidate(key("1"), &owned_event_id!("$d:localhost"), 200, 200),
+                tombstone(key("1"), &owned_event_id!("$e:localhost"), 300, 300),
+            ],
+        );
+        assert_eq!(update.removed.len(), MAX_ENTRIES - 1);
+        assert!(!update.removed.iter().any(|(k, _)| k == &key("0")));
+        assert!(update.removed.contains(&(key("1"), RemovalReason::Replaced)));
+        assert!(!update.removed.contains(&(key("1"), RemovalReason::Expired)));
+        assert_eq!(map.live(100).count(), 1);
     }
 }

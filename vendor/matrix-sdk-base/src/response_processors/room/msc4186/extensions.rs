@@ -11,7 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-
+// Modified by Morpheus. See MORPHEUS_PATCH.md in the matrix-sdk-base crate.
 use std::collections::BTreeMap;
 #[cfg(feature = "unstable-msc4354")]
 use std::collections::BTreeSet;
@@ -155,7 +155,7 @@ pub async fn sticky_events(
             #[cfg(feature = "e2e-encryption")]
             e2ee,
             candidates: Vec::new(),
-            pending: Vec::new(),
+            pending: PendingEnvelopes::default(),
             keyless: Vec::new(),
         };
 
@@ -185,6 +185,7 @@ pub async fn sticky_events(
 
         let StickyEventsCollector { now, candidates, pending, keyless, .. } = collector;
 
+        let pending = pending.unresolved();
         if candidates.is_empty() && pending.is_empty() && keyless.is_empty() {
             continue;
         }
@@ -206,26 +207,58 @@ pub async fn sticky_events(
 /// candidates and, for the encrypted ones that can't be decrypted, pending
 /// events.
 #[cfg(feature = "unstable-msc4354")]
-struct StickyEventsCollector<'a> {
+struct StickyEventsCollector<'a, 'event> {
     keyless_generation: u64,
     now: u64,
     room_id: &'a RoomId,
     #[cfg(feature = "e2e-encryption")]
     e2ee: &'a e2ee::E2EE<'a>,
     candidates: Vec<Candidate>,
-    pending: Vec<PendingEvent>,
+    pending: PendingEnvelopes<'event>,
     keyless: Vec<KeylessStickyEvent>,
 }
 
+// Track identical ciphertext within one room and sync only. Preserve the
+// order of the first pending copy. A key can arrive between processing the
+// timeline and the extension, before the queue capacity check.
 #[cfg(feature = "unstable-msc4354")]
-impl StickyEventsCollector<'_> {
+#[derive(Default)]
+struct PendingEnvelopes<'a> {
+    unresolved: std::collections::HashMap<&'a str, bool>,
+    events: Vec<PendingEvent>,
+}
+
+#[cfg(feature = "unstable-msc4354")]
+impl<'a> PendingEnvelopes<'a> {
+    fn defer(&mut self, raw: &'a Raw<AnySyncTimelineEvent>, event: PendingEvent) {
+        use std::collections::hash_map::Entry;
+
+        if let Entry::Vacant(slot) = self.unresolved.entry(raw.json().get()) {
+            slot.insert(true);
+            self.events.push(event);
+        }
+    }
+
+    fn resolve(&mut self, raw: &'a Raw<AnySyncTimelineEvent>) {
+        self.unresolved.insert(raw.json().get(), false);
+    }
+
+    fn unresolved(mut self) -> Vec<PendingEvent> {
+        let status = self.unresolved;
+        self.events.retain(|item| status.get(item.event.json().get()) == Some(&true));
+        self.events
+    }
+}
+
+#[cfg(feature = "unstable-msc4354")]
+impl<'event> StickyEventsCollector<'_, 'event> {
     /// Collect `raw`, if it is a sticky event. `processed` is its already
     /// processed (thus decrypted) form, when it went through the timeline
     /// processing.
     #[cfg_attr(not(feature = "e2e-encryption"), allow(clippy::unused_async))]
     async fn collect(
         &mut self,
-        raw: &Raw<AnySyncTimelineEvent>,
+        raw: &'event Raw<AnySyncTimelineEvent>,
         processed: Option<&TimelineEvent>,
     ) {
         let Some(meta) = classify(self.now, raw) else {
@@ -245,17 +278,21 @@ impl StickyEventsCollector<'_> {
             Payload::Encrypted { .. } => match processed.map(|processed| &processed.kind) {
                 // Already decrypted by the timeline processing.
                 Some(kind @ TimelineEventKind::Decrypted(_)) => {
+                    self.pending.resolve(raw);
                     self.keyless.extend(resolve_keyless(meta.clone(), kind.clone()));
                     self.candidates.extend(resolve(meta, kind.clone()));
                 }
 
                 // The timeline processing couldn't decrypt it, no point in
                 // trying again right away.
-                Some(_) => self.pending.push(PendingEvent {
-                    keyless_generation: self.keyless_generation,
-                    meta,
-                    event: raw.clone(),
-                }),
+                Some(_) => self.pending.defer(
+                    raw,
+                    PendingEvent {
+                        keyless_generation: self.keyless_generation,
+                        meta,
+                        event: raw.clone(),
+                    },
+                ),
 
                 // Not processed yet: try to decrypt it.
                 None => {
@@ -267,10 +304,16 @@ impl StickyEventsCollector<'_> {
 
                     #[cfg(feature = "e2e-encryption")]
                     match decrypt(self.e2ee, self.room_id, event).await {
-                        Decryption::Resolved(candidate) => self.candidates.push(candidate),
-                        Decryption::Keyless(receipt) => self.keyless.push(receipt),
-                        Decryption::Pending(event) => self.pending.push(event),
-                        Decryption::Dropped => {}
+                        Decryption::Resolved(candidate) => {
+                            self.pending.resolve(raw);
+                            self.candidates.push(candidate);
+                        }
+                        Decryption::Keyless(receipt) => {
+                            self.pending.resolve(raw);
+                            self.keyless.push(receipt);
+                        }
+                        Decryption::Pending(event) => self.pending.defer(raw, event),
+                        Decryption::Dropped => self.pending.resolve(raw),
                     }
 
                     #[cfg(not(feature = "e2e-encryption"))]
@@ -281,10 +324,32 @@ impl StickyEventsCollector<'_> {
                             "Keeping an encrypted sticky event aside, it can't be decrypted \
                              without encryption support"
                         );
-                        self.pending.push(event);
+                        self.pending.defer(raw, event);
                     }
                 }
             },
         }
     }
+}
+
+#[cfg(all(test, feature = "unstable-msc4354"))]
+#[test]
+fn sticky_resolution_before_parking_releases_the_duplicate_slot() {
+    let raw: Raw<AnySyncTimelineEvent> = serde_json::from_value(serde_json::json!({
+        "type": "m.room.encrypted", "sender": "@alice:example.org",
+        "event_id": "$member:example.org", "origin_server_ts": 1,
+        "content": { "session_id": "session" },
+        "msc4354_sticky": { "duration_ms": 60_000 },
+    }))
+    .unwrap();
+    let event = PendingEvent {
+        keyless_generation: 1,
+        meta: classify(1, &raw).unwrap(),
+        event: raw.clone(),
+    };
+    let mut batch = PendingEnvelopes::default();
+    batch.defer(&raw, event.clone());
+    batch.resolve(&raw);
+    batch.defer(&raw, event);
+    assert!(batch.unresolved().is_empty());
 }
