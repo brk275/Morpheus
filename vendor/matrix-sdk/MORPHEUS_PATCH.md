@@ -592,6 +592,15 @@ errors do not prove unchanged store state or completed remote backup. Complete
 export overflow is an error. See `../matrix-sdk-crypto/MORPHEUS_PATCH.md` for
 bounds, provenance, original fixtures and the still-open application/IO gates.
 
+## Encrypted call recovery
+
+After an encrypted sticky call joins, Morpheus offers up to eight distinct
+pending sessions from that joined room to the SDK's existing backup worker.
+Selection skips expired and oversized events and keeps the queue intact.
+The client still controls backup policy, availability, deduplication and
+backoff. Only normal SDK decryption can supply membership. A new account
+without a backed-up room key still needs the sender to renew membership.
+
 ## Matrix SDK 0.20.1 backports
 
 The local package remains at the recorded 0.19.1 revision. The

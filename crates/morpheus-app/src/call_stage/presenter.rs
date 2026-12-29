@@ -160,6 +160,7 @@ async fn present_roster(
     loop {
         let update = roster.borrow_and_update().clone();
         let token = update.token;
+        let pending_updates = update.pending_updates;
         let members: Vec<_> = update.members.into_iter().map(participant_item).collect();
         let (done, shown) = oneshot::channel();
         let calls_for_ui = calls.clone();
@@ -170,6 +171,7 @@ async fn present_roster(
                 &calls_for_ui,
                 &mut lock(&applied_for_ui),
                 token,
+                pending_updates,
                 members,
             );
             let _ = done.send(());
@@ -242,6 +244,7 @@ fn apply_roster(
     calls: &CallController,
     applied: &mut Applied,
     token: u64,
+    pending_updates: bool,
     members: Vec<CallParticipantItem>,
 ) {
     if applied.fenced(token) {
@@ -250,6 +253,7 @@ fn apply_roster(
     let current = calls.video_token();
     if token != current {
         if applied.roster_token != current {
+            ui.set_native_call_pending_updates(false);
             ui.set_native_call_participants(ModelRc::new(VecModel::from(
                 Vec::<CallParticipantItem>::new(),
             )));
@@ -257,6 +261,7 @@ fn apply_roster(
         }
         return;
     }
+    ui.set_native_call_pending_updates(pending_updates);
     ui.set_native_call_participants(ModelRc::new(VecModel::from(members)));
     applied.roster_token = current;
 }

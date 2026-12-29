@@ -217,6 +217,7 @@ impl VideoUpdate {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RosterUpdate {
+    pub pending_updates: bool,
     pub token: u64,
     pub members: Vec<ParticipantInfo>,
 }
@@ -276,6 +277,7 @@ pub async fn run_remote_video(
     stage.reload(&roster_updates, active_token);
     stage.replan();
     stage.publish(&updates, active_token);
+    let mut recovery = PendingRecovery::new(Instant::now());
     let mut requests_open = true;
     let mut conversion: Option<ConversionBatch> = None;
 
@@ -315,7 +317,13 @@ pub async fn run_remote_video(
             }
             _ = refresh.tick() => {
                 stage.presenter.cooling.clear();
-                stage.reload(&roster_updates, active_token);
+                if active_token.load(Ordering::SeqCst) != token {
+                    break;
+                }
+                let now = Instant::now();
+                let pending = rtc.pending_call_updates(room_id, recovery.due(now));
+                recovery.observe(now, pending);
+                stage.reload_with_pending(&roster_updates, active_token, pending);
                 stage.replan();
             }
             converted = async { conversion.as_mut().expect("guarded conversion").await }, if conversion.is_some() => {
@@ -362,20 +370,59 @@ pub async fn run_remote_video(
     }
 }
 
+/// The join itself makes the first request. Sync can deliver encrypted
+/// membership later. Use the existing roster clock with no detached worker.
+struct PendingRecovery {
+    next: Instant,
+    remaining: u8,
+}
+
+impl PendingRecovery {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now + Duration::from_secs(10),
+            remaining: 3,
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.remaining > 0 && now >= self.next
+    }
+
+    fn observe(&mut self, now: Instant, pending: bool) {
+        if !pending {
+            // A new episode gets its own budget, but clearing the queue
+            // never shortens the cooldown between requests.
+            self.remaining = 3;
+        } else if self.due(now) {
+            self.remaining -= 1;
+            self.next = now + Duration::from_secs(30);
+        }
+    }
+}
+
 fn publish_roster(
     updates: &watch::Sender<RosterUpdate>,
     token: u64,
     members: Vec<ParticipantInfo>,
+    pending_updates: bool,
     active_token: &AtomicU64,
 ) {
     if active_token.load(Ordering::SeqCst) != token {
         return;
     }
     updates.send_if_modified(|current| {
-        if current.token == token && current.members == members {
+        if current.token == token
+            && current.members == members
+            && current.pending_updates == pending_updates
+        {
             false
         } else {
-            *current = RosterUpdate { token, members };
+            *current = RosterUpdate {
+                token,
+                members,
+                pending_updates,
+            };
             true
         }
     });
@@ -384,6 +431,9 @@ fn publish_roster(
 /// The call operations the stage needs, kept narrow so the stage's
 /// bookkeeping does not depend on a live call.
 trait StageMedia {
+    fn pending_updates(&self) -> bool {
+        false
+    }
     fn participants(&self) -> Vec<ParticipantInfo>;
     fn track(&self, key: &TileKey) -> Option<Arc<dyn RemoteTrackHandle>>;
     fn constrain(&self, key: &TileKey, constraints: MediaConstraints);
@@ -396,6 +446,10 @@ struct CallMedia<'a> {
 }
 
 impl StageMedia for CallMedia<'_> {
+    fn pending_updates(&self) -> bool {
+        self.rtc.pending_call_updates(self.room_id, false)
+    }
+
     fn participants(&self) -> Vec<ParticipantInfo> {
         self.rtc.participants(self.room_id).unwrap_or_default()
     }
@@ -499,11 +553,22 @@ impl<M: StageMedia> Stage<M> {
     }
 
     fn reload(&mut self, roster_updates: &watch::Sender<RosterUpdate>, active_token: &AtomicU64) {
+        let pending = self.media.pending_updates();
+        self.reload_with_pending(roster_updates, active_token, pending);
+    }
+
+    fn reload_with_pending(
+        &mut self,
+        roster_updates: &watch::Sender<RosterUpdate>,
+        active_token: &AtomicU64,
+        pending: bool,
+    ) {
         self.participants = self.media.participants();
         publish_roster(
             roster_updates,
             self.token,
             self.participants.clone(),
+            pending,
             active_token,
         );
     }
@@ -1317,6 +1382,44 @@ mod tests {
 
     use super::*;
     use morpheus_rtc::{I420Buffer, ParticipantStreamInfo};
+
+    #[test]
+    fn delayed_membership_recovery_is_bounded_across_queue_flapping() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut retry = PendingRecovery::new(start);
+        assert!(!retry.due(at(9)));
+        retry.observe(at(10), false);
+        for seconds in [20, 50, 80] {
+            assert!(retry.due(at(seconds)));
+            retry.observe(at(seconds), true);
+            assert!(!retry.due(at(seconds + 29)));
+        }
+        assert!(!retry.due(at(500)));
+        retry.observe(at(501), false);
+        assert!(retry.due(at(502)));
+        retry.observe(at(502), true);
+        retry.observe(at(503), false);
+        assert!(!retry.due(at(504)));
+        assert!(retry.due(at(532)));
+    }
+
+    #[test]
+    fn pending_updates_follow_the_current_join_without_adding_members() {
+        let active = AtomicU64::new(2);
+        let (tx, rx) = watch::channel(RosterUpdate {
+            token: 2,
+            members: Vec::new(),
+            pending_updates: false,
+        });
+        publish_roster(&tx, 2, Vec::new(), true, &active);
+        assert!(rx.borrow().pending_updates);
+        assert!(rx.borrow().members.is_empty());
+        publish_roster(&tx, 1, Vec::new(), false, &active);
+        assert!(rx.borrow().pending_updates);
+        publish_roster(&tx, 2, Vec::new(), false, &active);
+        assert!(!rx.borrow().pending_updates);
+    }
 
     fn padded_frame(rotation: VideoRotation) -> VideoFrame {
         VideoFrame {

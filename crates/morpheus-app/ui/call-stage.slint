@@ -336,6 +336,7 @@ export component CallStage inherits Rectangle {
     in property <int> pages: 1;
     in property <int> tile-count: 0;
     in property <bool> media-degraded: false;
+    in property <bool> pending-updates;
     in property <[CallParticipantItem]> participants;
     in property <bool> call-connected: false;
     in property <bool> calls-enabled: false;
@@ -364,9 +365,10 @@ export component CallStage inherits Rectangle {
     property <length> open-button-height: max(42px, 16px * root.text-scale + 18px);
     property <length> controls-height: root.can-open-slot ? root.open-button-height + 22px : 0px;
     property <length> stage-x: root.inset;
-    property <length> stage-y: root.inset;
+    property <bool> waiting-keys: root.call-connected && root.pending-updates;
+    property <length> stage-y: root.inset + (root.waiting-keys ? key-note.height + 6px : 0px);
     property <length> stage-width: max(0px, root.width - 2 * root.inset - (root.roster-shown ? root.roster-width + root.inset : 0px));
-    property <length> stage-height: max(0px, root.height - 2 * root.inset - root.pager-height - root.controls-height);
+    property <length> stage-height: max(0px, root.height - root.stage-y - root.inset - root.pager-height - root.controls-height);
     property <int> count: root.tiles.length;
     // Stage buttons: an explicit control radius wins, otherwise each keeps
     // its built-in share of the stage corner. States follow the window's.
@@ -504,6 +506,29 @@ export component CallStage inherits Rectangle {
 
     background: root.palette.elevated;
     border-radius: root.corner * 1.4;
+
+    property <bool> show-key-help: false;
+    changed waiting-keys => { root.show-key-help = false; }
+    Timer {
+        interval: 30000ms;
+        running: root.waiting-keys && !root.show-key-help;
+        triggered => { root.show-key-help = root.waiting-keys; }
+    }
+    key-note := Text {
+        visible: root.waiting-keys;
+        x: root.stage-x;
+        y: root.inset;
+        width: root.stage-width;
+        height: self.preferred-height;
+        text: !root.waiting-keys ? "" : root.show-key-help
+            ? "Still waiting for encryption keys. If someone is missing, ask them to leave and rejoin the call."
+            : "Encrypted updates pending. Some participants may be missing.";
+        color: root.palette.ink;
+        font-size: 12px * root.text-scale;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+        accessible-live-region: polite;
+    }
 
     if root.count == 0 && !root.featured-visible : VerticalLayout {
         x: root.stage-x;
@@ -702,7 +727,7 @@ export component CallStage inherits Rectangle {
             x: 12px;
             y: call-roster.y + 2px;
             width: parent.width - 24px;
-            text: "Nobody is in this call yet";
+            text: root.waiting-keys ? "Waiting for room updates" : "Nobody is in this call yet";
             color: root.palette.muted;
             font-size: 11px * root.text-scale;
             wrap: word-wrap;
