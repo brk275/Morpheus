@@ -372,7 +372,9 @@ impl NodeWrapper<'_> {
 
         if state.is_read_only_supported() && state.is_read_only_or_disabled() {
             atspi_state.insert(State::ReadOnly);
-        } else {
+        } else if !state.is_disabled() {
+            // Buttons do not support ReadOnly. A disabled button must
+            // still lose both interactive states in queries and events.
             atspi_state.insert(State::Enabled | State::Sensitive);
         }
 

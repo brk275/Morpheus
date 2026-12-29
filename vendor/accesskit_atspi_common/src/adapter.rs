@@ -854,6 +854,22 @@ mod tests {
         assert!(matches!(ops[0], CacheOp::Added(_)));
         drop(ops);
 
+        // Keep the same accessible object across disabled/enabled updates
+        // after it enters the tree, as with a newly revealed restart button.
+        let window = adapter.platform_node(adapter.root_id());
+        let button = adapter.platform_node(window.child_at_index(1).unwrap().unwrap());
+        for disabled in [true, false] {
+            let mut next = Node::new(Role::Button);
+            if disabled {
+                next.set_disabled();
+            }
+            adapter.update(update(vec![(LocalNodeId(2), next)]));
+            let states = button.state();
+            assert!(!states.contains(atspi_common::State::Defunct));
+            assert_eq!(states.contains(atspi_common::State::Enabled), !disabled);
+            assert_eq!(states.contains(atspi_common::State::Sensitive), !disabled);
+        }
+
         // Focus alone does not make a button below a hidden group reachable.
         // Moving it into the window must restore its Accessible interface.
         let group = LocalNodeId(1);
