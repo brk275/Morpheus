@@ -242,6 +242,11 @@ class AppImageAcceptanceTests(unittest.TestCase):
         self.assertEqual(target.selector_code('Available version: private-value'), 'candidate_version')
         self.assertEqual(target.selector_code('private-value'), 'unknown_selector')
 
+    def test_update_child_reports_only_allowed_input_categories(self):
+        line = 'MORPHEUS_APPIMAGE_QA_FAILURE {"reason":"command_http_forbidden","operation":"download-linuxdeploy"}'
+        self.assertEqual(target.child_failure(line).facts(),
+                         {"reason": "command_http_forbidden", "operation": "download-linuxdeploy"})
+
     def test_command_timeout_is_fixed_and_still_cleans_owned_process(self):
         with tempfile.TemporaryDirectory() as folder:
             commands = target.Commands(Path(folder))

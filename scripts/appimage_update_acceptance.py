@@ -53,6 +53,18 @@ FAILURES = frozenset(("acceptance", "command_failed", "command_deadline", "ui_de
 OPERATIONS = frozenset(("command", "source_revision", "source_export", "signer_version", "key_generation",
                         "signing", "openssl", "certificate_install", "certificate_refresh", "certificate_remove",
                         "package_build", "metadata", "containment", "ui_case", "accessibility"))
+# Independent allowlists for the build worker's scanned failure record.
+FAILURES |= frozenset(("build_identity", "build_tool", "build_configuration", "build_output",
+                       "build_notices", "command_deadline", "command_output", "command_exit", "command_pipe",
+                       "command_cleanup", "command_input", "command_http_forbidden", "command_http_not_found",
+                       "command_http_rate_limited", "command_http_unavailable", "command_http_rejected",
+                       "command_download_transport", "command_download_tls"))
+OPERATIONS |= frozenset(("source-head", "source-clean", "source-archive", "cargo-version", "packager-version",
+                         "download-linuxdeploy", "download-appimage-plugin", "download-pipewire-dsc",
+                         "download-pipewire-original", "download-pipewire-debian", "download-pipewire-patch",
+                         "download-runtime-fuse", "download-runtime-mimalloc", "download-runtime-musl",
+                         "download-runtime-runtime", "download-runtime-squashfuse", "download-runtime-zlib",
+                         "download-runtime-zstd", "native-build", "package", "extract", "update-metadata"))
 SELECTORS = {
     "Open interactive preview without signing in": "preview", "Open settings": "settings",
     "Check for updates": "check", "Download update": "download", "Discard update": "discard",

@@ -636,6 +636,13 @@ class DownloadAndEnvironmentTests(unittest.TestCase):
             with self.subTest(change=list(change)), self.assertRaises(P.PackageFailure):
                 P.validate_update_parameters(valid | change)
 
+    def test_update_failure_uses_fixed_codes_without_exception_text(self):
+        self.assertEqual(P.update_failure(M.PackageDownloadFailure("http_forbidden"), "download-linuxdeploy"),
+                         {"operation": "download-linuxdeploy", "reason": "command_http_forbidden"})
+        self.assertEqual(P.update_failure(P.PackageFailure("configuration"), "/private/path"),
+                         {"operation": "package_build", "reason": "build_configuration"})
+        self.assertNotIn("private-value", str(P.update_failure(ValueError("private-value"), "source-archive")))
+
     def test_update_source_archive_requires_clean_selected_head_and_complete_version_proof(self):
         revision = "a" * 40
         for head, clean, proof_error in ((revision.encode() + b"\n", b"", None),
@@ -661,7 +668,7 @@ class DownloadAndEnvironmentTests(unittest.TestCase):
                                "GITHUB_EVENT_PATH": str(event), "GITHUB_ACTOR": "brk275",
                                "GITHUB_TRIGGERING_ACTOR": "brk275", "GITHUB_ACTOR_ID": "42"}
                 archive, proof = b"synthetic complete archive", {"fixture": "version-only proof"}
-                runner = SimpleNamespace(run=mock.Mock(side_effect=[head, clean]),
+                runner = SimpleNamespace(last_stage="source-head", run=mock.Mock(side_effect=[head, clean]),
                                          source_archive=mock.Mock(return_value=archive))
                 with mock.patch.dict(P.os.environ, environment, clear=True), \
                         mock.patch.object(P, "ROOT", exported), \
