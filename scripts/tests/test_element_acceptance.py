@@ -72,6 +72,16 @@ class EvidenceTests(unittest.TestCase):
             output = "\n".join(lines[:count])
             self.assertEqual(target.native_stages(output), target.NATIVE_STAGES[:count])
             self.assertEqual(target.diagnostics(output), {"native_stage": target.NATIVE_STAGES[count - 1]})
+        for reason in target.ROSTER_FAILURES:
+            marker = target.NATIVE_STAGE_PREFIX + reason
+            output = "\n".join(lines + [marker])
+            self.assertEqual(target.diagnostics(output), {"native_stage": reason})
+            self.assertEqual(target.evidence(output), {})
+            for bad in (marker, "\n".join(lines[:-1] + [marker]), output + " extra",
+                        output + "\n" + marker, output + "\n" + lines[-1]):
+                self.assertEqual(target.native_stages(bad), ("invalid",))
+        unknown = "\n".join(lines + [target.NATIVE_STAGE_PREFIX + "late_browser_opaque"])
+        self.assertEqual(target.diagnostics(unknown), {"native_stage": "invalid"})
         self.assertEqual(target.native_stages("ordinary private log"), ())
         for output in (lines[1], lines[0] + "\n" + lines[0], "\n".join(lines + [lines[-1]]),
                        lines[0] + " private", target.NATIVE_STAGE_PREFIX + "opaque_secret",
@@ -91,10 +101,10 @@ class EvidenceTests(unittest.TestCase):
                 fixture.chmod(0o600)
                 (root / "browser-ready").touch()
                 runner = target.Runner(root, "scanner")
+                stages = "".join(target.NATIVE_STAGE_PREFIX + value + "\n"
+                                 for value in (*target.NATIVE_STAGES, "late_browser_missing_session"))
                 native = self.anchored_log(runner, "native.log", (
-                    "opaque-fixture-panic\nMORPHEUS_ELEMENT_CHECK native_audio=true\n"
-                    + target.NATIVE_STAGE_PREFIX + "microphone_cryptor\n"
-                    + target.NATIVE_STAGE_PREFIX + "late_login\n").encode())
+                    "opaque-fixture-panic\nMORPHEUS_ELEMENT_CHECK native_audio=true\n" + stages).encode())
                 browser = self.anchored_log(runner, "browser.log", b"MORPHEUS_ELEMENT_STAGE browser_group_roster\n")
                 native.joined = browser.joined = False
                 native.status = mock.Mock(return_value=1)
@@ -143,7 +153,8 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(target.evidence(output),
                                  {"native_audio": True, "official_image": True} if scanner_status == 0 and not join_failure and not service_failure else {})
                 self.assertEqual(target.diagnostics(output).get("native_stage"),
-                                 "late_login" if scanner_status == 0 and not join_failure and not service_failure else None)
+                                 "late_browser_missing_session"
+                                 if scanner_status == 0 and not join_failure and not service_failure else None)
 
     @staticmethod
     def anchored_log(runner, name, data):

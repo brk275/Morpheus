@@ -157,6 +157,8 @@ impl StickyEventsUpdate {
 /// until it expires, like any other, for the sake of a single code path.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingEvent {
+    /// Initial result category for the isolated stock peer fixture.
+    pub diagnostic: &'static str,
     /// Receipt lifetime when the encrypted event was first collected. A retry
     /// may still finish after leave/rejoin; it must not revive that receipt.
     pub keyless_generation: u64,
@@ -168,6 +170,20 @@ pub(crate) struct PendingEvent {
 }
 
 impl PendingEvent {
+    pub(crate) fn initial_state(kind: &TimelineEventKind) -> &'static str {
+        use matrix_sdk_common::deserialized_responses::UnableToDecryptReason as Reason;
+
+        let TimelineEventKind::UnableToDecrypt { utd_info, .. } = kind else {
+            return "other_pending";
+        };
+        match &utd_info.reason {
+            Reason::MissingMegolmSession { withheld_code: None } => "missing_session",
+            Reason::MissingMegolmSession { .. } => "withheld",
+            Reason::UnknownMegolmMessageIndex => "unknown_index",
+            _ => "other_pending",
+        }
+    }
+
     /// Return the Megolm session the event was encrypted with (if any).
     fn session_id(&self) -> Option<&str> {
         match &self.meta.payload {
@@ -243,6 +259,29 @@ impl StickyEvents {
     /// The sticky events that are currently live, in no particular order.
     pub fn live(&self) -> Vec<StickyEvent> {
         self.inner.state.lock().unwrap().map.live(now_ms()).collect()
+    }
+
+    /// Read only the fixed state label for the isolated stock peer fixture.
+    #[doc(hidden)]
+    pub fn diagnostic_event_state(&self, event_id: &str) -> &'static str {
+        let state = self.inner.state.lock().unwrap();
+        let now = now_ms();
+        let mut found = None;
+        for item in state.map.live(now) {
+            if item.event_id.as_str() == event_id && found.replace("live").is_some() {
+                return "ambiguous";
+            }
+        }
+        for item in &state.pending {
+            if item.meta.expires_at <= now || item.meta.event_id.as_str() != event_id {
+                continue;
+            }
+            if found.is_some_and(|previous| previous != item.diagnostic) {
+                return "ambiguous";
+            }
+            found = Some(item.diagnostic);
+        }
+        found.unwrap_or("absent")
     }
 
     /// Subscribe to the changes of the map.
@@ -576,6 +615,7 @@ mod tests {
 
     fn pending(session_id: Option<&str>, expires_at: u64) -> PendingEvent {
         PendingEvent {
+            diagnostic: "other_pending",
             keyless_generation: 1,
             meta: StickyMeta {
                 sender: owned_user_id!("@alice:localhost"),

@@ -68,7 +68,11 @@ pub(crate) async fn decrypt(
             }
         }
         // Unable to decrypt, or no `OlmMachine` at all.
-        Ok(_) => Decryption::Pending(pending),
+        Ok(Some(decrypted)) => Decryption::Pending(PendingEvent {
+            diagnostic: PendingEvent::initial_state(&decrypted.kind),
+            ..pending
+        }),
+        Ok(None) => Decryption::Pending(pending),
         Err(error) => {
             warn!(?error, event_id = %pending.meta.event_id, "Failed to decrypt a sticky event");
             Decryption::Pending(pending)

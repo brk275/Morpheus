@@ -140,6 +140,7 @@ async fn test_keyless_extension_decryption_keeps_actual_unverified_metadata_and_
         &e2ee,
         room.room_id(),
         PendingEvent {
+            diagnostic: "other_pending",
             keyless_generation: generation,
             meta: classify(now_ms(), &raw).unwrap(),
             event: raw.clone(),
@@ -213,6 +214,7 @@ async fn test_keyless_key_before_initial_park_and_old_repark_generation_are_safe
         &e2ee,
         room.room_id(),
         PendingEvent {
+            diagnostic: "other_pending",
             keyless_generation: generation,
             meta: classify(now_ms(), &raw).unwrap(),
             event: raw.clone(),
@@ -236,6 +238,7 @@ async fn test_keyless_key_before_initial_park_and_old_repark_generation_are_safe
     sticky.activate_keyless();
     // Simulate an old retry re-parking after the room was left and rejoined.
     sticky.park(vec![PendingEvent {
+        diagnostic: "other_pending",
         keyless_generation: generation,
         meta: classify(now_ms(), &raw).unwrap(),
         event: raw,
@@ -254,6 +257,7 @@ async fn test_keyless_commit_releases_capacity_before_retry_cancellation() {
     let sticky = super::StickyEvents::new(room_id!("!ring:example.org").to_owned());
     let generation = sticky.keyless_live().generation;
     let pending = PendingEvent {
+        diagnostic: "other_pending",
         keyless_generation: generation,
         meta: classify(now_ms(), &raw).unwrap(),
         event: raw,
