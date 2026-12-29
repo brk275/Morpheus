@@ -253,6 +253,32 @@ impl StickyEvents {
         state.pending.iter().any(|event| event.meta.expires_at > now)
     }
 
+    /// Select at most eight small, live encrypted events from distinct sessions
+    /// for the SDK backup worker. Never remove or mark an event decrypted here.
+    #[cfg(feature = "e2e-encryption")]
+    #[doc(hidden)]
+    pub fn pending_backup_events(&self) -> Vec<Raw<AnySyncTimelineEvent>> {
+        let state = self.inner.state.lock().unwrap();
+        let now = now_ms();
+        let mut seen = BTreeSet::new();
+        state
+            .pending
+            .iter()
+            .rev()
+            .filter(|event| event.meta.expires_at > now && event.event.json().get().len() <= 65_536)
+            .filter_map(|event| {
+                let id = event.session_id()?;
+                // Megolm session IDs are unpadded base64-encoded 32-byte keys.
+                let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
+                if id.len() != 43 || !id.bytes().all(valid) || !seen.insert(id) {
+                    return None;
+                }
+                Some(event.event.clone())
+            })
+            .take(8)
+            .collect()
+    }
+
     /// Subscribe to the changes of the map.
     ///
     /// A subscriber that falls behind receives a
@@ -665,6 +691,26 @@ mod tests {
         assert!(sticky.has_pending_decryption());
         sticky.clear();
         assert!(!sticky.has_pending_decryption());
+    }
+
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_backup_selection_is_bounded_and_skips_invalid_events() {
+        let sticky = StickyEvents::new(room_id!("!room:localhost").to_owned());
+        let deadline = now_ms() + 60_000;
+        let mut large = pending(Some(&"a".repeat(43)), deadline);
+        large.event = serde_json::from_value(json!({ "data": "x".repeat(65_536) })).unwrap();
+        sticky.park(vec![
+            large,
+            pending(Some(&"b".repeat(43)), 1),
+            pending(Some(&"/".repeat(42)), deadline),
+            pending(Some(&"?".repeat(43)), deadline),
+        ]);
+        assert!(sticky.pending_backup_events().is_empty());
+        sticky.park((0..10).map(|i| pending(Some(&format!("{i:043}")), deadline)).collect());
+        assert_eq!(sticky.pending_backup_events().len(), 8);
+        sticky.clear();
+        assert!(sticky.pending_backup_events().is_empty());
     }
 
     #[cfg(feature = "e2e-encryption")]

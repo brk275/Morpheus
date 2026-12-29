@@ -461,6 +461,11 @@ impl RtcService {
         } else {
             LiveKitCall::join(&room, call_options).await?
         };
+        // Extension-only memberships bypass the timeline decryption handler.
+        // Queue one bounded backup pass after a successful encrypted join.
+        if options.interop_mode != InteropMode::RoomState && encryption_state.is_encrypted() {
+            room.recover_pending_sticky_events();
+        }
         let info = CallInfo {
             room_id: room_id.to_owned(),
             slot_id: options.slot_id,

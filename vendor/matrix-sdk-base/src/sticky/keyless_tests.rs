@@ -316,6 +316,30 @@ async fn test_keyless_delayed_key_after_redaction_does_not_revive_receipt() {
 }
 
 #[async_test]
+async fn test_sticky_backup_selection_preserves_pending_until_the_key_arrives() {
+    let bob = receiver().await;
+    let (alice, raw) = encrypted_member().await;
+    let room = bob.get_room(room_id!("!ring:example.org")).unwrap();
+    let sticky = room.sticky_events();
+    let mut updates = sticky.subscribe();
+    process(&bob, &extension(raw.clone())).await;
+    process(&bob, &extension(raw.clone())).await;
+    let selected = sticky.pending_backup_events();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].json().get(), raw.json().get());
+    assert!(sticky.has_pending_decryption());
+    assert!(sticky.live().is_empty());
+    import_keys(&alice, &bob).await;
+    let update = tokio::time::timeout(Duration::from_secs(5), updates.recv())
+        .await
+        .expect("membership should be visible after the room key arrives")
+        .unwrap();
+    assert_eq!(update.added.len(), 1);
+    assert!(sticky.pending_backup_events().is_empty());
+    assert_eq!(sticky.live().len(), 1);
+}
+
+#[async_test]
 async fn test_keyed_late_room_key_commits_once_with_real_metadata() {
     let bob = receiver().await;
     let (alice, raw) = encrypted_member().await;

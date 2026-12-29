@@ -531,6 +531,23 @@ impl Room {
         Ok(())
     }
 
+    /// Offer pending encrypted sticky events to the configured backup worker.
+    /// Uses the same account-local download policy as timeline failures. The
+    /// normal room-key stream handles decryption and membership validation.
+    #[cfg(all(feature = "e2e-encryption", feature = "unstable-msc4354"))]
+    pub fn recover_pending_sticky_events(&self) {
+        if self.state() != RoomState::Joined || !self.encryption_state().is_encrypted() {
+            return;
+        }
+        let backups = self.client.encryption().backups();
+        for raw in self.sticky_events().pending_backup_events() {
+            // The sticky classifier admits only m.room.encrypted here. The
+            // worker still deserializes the event and checks the algorithm.
+            let event: Raw<OriginalSyncRoomEncryptedEvent> = raw.cast_unchecked();
+            backups.maybe_download_room_key(self.room_id().to_owned(), event);
+        }
+    }
+
     /// Get the inner client saved in this room instance.
     ///
     /// Returns the client this room is part of.

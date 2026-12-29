@@ -134,3 +134,12 @@ extraction negatives, byte/count bounds and broadcast lag,
 alongside upstream keyed-map tests. Live application receipt and redaction
 tests are separate from these unit regressions. No local native build or test
 execution was used to claim acceptance.
+
+## Encrypted call recovery
+
+After an encrypted sticky call joins, Morpheus offers up to eight distinct
+pending sessions from that joined room to the SDK's existing backup worker.
+Selection skips expired and oversized events and keeps the queue intact.
+The client still controls backup policy, availability, deduplication and
+backoff. Only normal SDK decryption can supply membership. A new account
+without a backed-up room key still needs the sender to renew membership.
