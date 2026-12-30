@@ -20,7 +20,7 @@ pub(super) const FILES: [&str; 7] = [
 pub(super) const MARKER_LIMIT: usize = 16 * 1024;
 // Generated from the reviewed template and resource contract, not user input.
 pub(super) const UNINSTALL_CONTRACT: &str =
-    "573e1701d439be21dd0bcc22a00fe2bb5976e613bb7287e8a601a5def0518390";
+    "d6b8625992af307a15ceb0fb23aaeca6ad8bb0b8c9aef8323e9977c66b441cd7";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

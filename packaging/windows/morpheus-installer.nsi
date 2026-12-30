@@ -380,18 +380,12 @@ Section Install
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
-  ; Create resources directory structure
-  {{#each resources_dirs}}
-    CreateDirectory "$INSTDIR\\{{this}}"
-  {{/each}}
+  ; Only the two directories in the signed resource ledger are permitted.
+  CreateDirectory "$INSTDIR\licenses"
+  CreateDirectory "$INSTDIR\themes"
 
   ; Copy resources
   {{#each resources}}
-    File /a "/oname={{this}}" "{{@key}}"
-  {{/each}}
-
-  ; Copy external binaries
-  {{#each binaries}}
     File /a "/oname={{this}}" "{{@key}}"
   {{/each}}
 
@@ -433,18 +427,15 @@ Section Install
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" "1"
   WriteRegDWORD SHCTX "${UNINSTKEY}" "EstimatedSize" "${ESTIMATEDSIZE}"
 
-  ; Create start menu shortcut (GUI)
+  ; Silent and passive installs must consult /NS before any shell writes.
+  IfSilent check_ns_flag 0
+  ${IfThen} $PassiveMode == 1 ${|} Goto check_ns_flag ${|}
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     Call CreateStartMenuShortcut
   !insertmacro MUI_STARTMENU_WRITE_END
-
-  ; Create shortcuts for silent and passive installers, which
-  ; can be disabled by passing `/NS` flag
-  ; GUI installer has buttons for users to control creating them
-  IfSilent check_ns_flag 0
-  ${IfThen} $PassiveMode == 1 ${|} Goto check_ns_flag ${|}
   Goto shortcuts_done
   check_ns_flag:
+    ClearErrors
     ${GetOptions} $CMDLINE "/NS" $R0
     IfErrors 0 shortcuts_done
       Call CreateDesktopShortcut
@@ -490,15 +481,14 @@ Section Uninstall
   ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
 
-  ; Delete resources
-  {{#each resources}}
-    Delete "$INSTDIR\\{{this}}"
-  {{/each}}
-
-  ; Delete external binaries
-  {{#each binaries}}
-    Delete "$INSTDIR\\{{this}}"
-  {{/each}}
+  ; Remove only the exact resources in the pinned install contract.
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\licenses\Symphonia-MPL-2.0.txt"
+  Delete "$INSTDIR\licenses\Symphonia-NOTICE.txt"
+  Delete "$INSTDIR\themes\aurora.toml"
+  Delete "$INSTDIR\licenses\THIRD-PARTY-NOTICES.txt"
+  Delete "$INSTDIR\licenses\THIRD-PARTY-NOTICES.json"
+  Delete "$INSTDIR\morpheus-install.json"
 
   ; Delete app associations
   {{#each file_associations as |association| ~}}
@@ -518,9 +508,8 @@ Section Uninstall
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"
 
-  {{#each resources_dirs}}
-  RMDir /REBOOTOK "$INSTDIR\\{{this}}"
-  {{/each}}
+  RMDir /REBOOTOK "$INSTDIR\licenses"
+  RMDir /REBOOTOK "$INSTDIR\themes"
   RMDir "$INSTDIR"
 
   ; Remove start menu shortcut

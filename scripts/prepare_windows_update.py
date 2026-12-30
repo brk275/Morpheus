@@ -18,7 +18,7 @@ MARKER_LIMIT = 16 * 1024
 FILES = ("LICENSE", "licenses/Symphonia-MPL-2.0.txt", "licenses/Symphonia-NOTICE.txt",
          "morpheus-app.exe", "themes/aurora.toml",
          "licenses/THIRD-PARTY-NOTICES.txt", "licenses/THIRD-PARTY-NOTICES.json")
-CONTRACT_SHA256 = "573e1701d439be21dd0bcc22a00fe2bb5976e613bb7287e8a601a5def0518390"
+CONTRACT_SHA256 = "d6b8625992af307a15ceb0fb23aaeca6ad8bb0b8c9aef8323e9977c66b441cd7"
 
 
 def require(condition, message):

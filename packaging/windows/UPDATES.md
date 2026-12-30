@@ -65,12 +65,13 @@ reviewed manual installation; a version-only claim is insufficient.
 
 Marker schema 2 and `windows-payload-v2` bind the exact seven paths in
 `update-contract.json`; its canonical SHA-256 is
-`573e1701d439be21dd0bcc22a00fe2bb5976e613bb7287e8a601a5def0518390`.
+`d6b8625992af307a15ceb0fb23aaeca6ad8bb0b8c9aef8323e9977c66b441cd7`.
 The two added resources are exactly `licenses/THIRD-PARTY-NOTICES.txt` and
 `licenses/THIRD-PARTY-NOTICES.json`. NSIS receives those exact explicit resources;
-no wildcard or optional arbitrary resource is admitted. The original template
-bytes remain pinned; its generated resource File/Delete ledger now has seven
-entries and the marker. The native parser, producer and contract change together.
+no wildcard or optional arbitrary resource is admitted. The pinned template creates only the licenses and themes
+directories. Its explicit uninstall list covers all seven files and the marker.
+Silent and passive installs honor `/NS` before writing either shortcut.
+The previous template fingerprint requires a fresh manual installation. The native parser, producer and contract change together.
 
 V1's five-resource payload and schema-1 install marker are **not** reinterpreted.
 The feed enum retains V1 as a distinct, unsupported legacy format; the V2 helper

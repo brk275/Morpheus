@@ -207,6 +207,25 @@ class PackageConfigTests(unittest.TestCase):
         uninstall = template.split("Section Uninstall\n", 1)[1].split("SectionEnd", 1)[0]
         self.assertLess(uninstall.index("!insertmacro MorpheusAcquireLifetimeLock"), uninstall.index('Delete "$INSTDIR'))
 
+    def test_windows_installer_directory_and_delete_lists_match_the_update_ledger(self):
+        root = Path(__file__).resolve().parents[2]
+        template = (root / "packaging/windows/morpheus-installer.nsi").read_text()
+        install = template.split("Section Install\n", 1)[1].split("SectionEnd", 1)[0]
+        uninstall = template.split("Section Uninstall\n", 1)[1].split("SectionEnd", 1)[0]
+        expected = set(prepare_windows_update.FILES) | {"morpheus-install.json", "uninstall.exe"}
+        folders = sorted({name.split("/")[0] for name in expected if "/" in name})
+        def paths(section, command):
+            prefix = command + ' "$INSTDIR\\'
+            return sorted(line.strip()[len(prefix):-1].replace("\\", "/").replace("${MAINBINARYNAME}", "morpheus-app")
+                          for line in section.splitlines() if line.strip().startswith(prefix))
+        self.assertEqual(paths(install, "CreateDirectory"), folders)
+        self.assertEqual(paths(uninstall, "RMDir /REBOOTOK"), folders)
+        self.assertEqual(paths(uninstall, "Delete"), sorted(expected))
+        self.assertLess(install.index("IfSilent check_ns_flag"), install.index("MUI_STARTMENU_WRITE_BEGIN"))
+        silent = install.split("check_ns_flag:", 1)[1]
+        self.assertLess(silent.index('"/NS"'), silent.index("IfErrors 0 shortcuts_done"))
+        self.assertLess(silent.index("IfErrors 0 shortcuts_done"), silent.index("Call Create"))
+
     def test_windows_fresh_destination_normalization_allows_an_absent_leaf(self):
         root = Path(__file__).resolve().parents[2]
         template = (root / "packaging/windows/morpheus-installer.nsi").read_text()
