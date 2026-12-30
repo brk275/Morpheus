@@ -1539,14 +1539,7 @@ impl AccountManager {
         let loaded = match state.loaded.get(id) {
             Some(loaded) => loaded.clone(),
             None => {
-                let secret = load_secret(id, self._access_lock.clone()).await?;
-                if secret.version != SECRET_VERSION
-                    || secret.store_passphrase.is_empty()
-                    || secret.session.meta().user_id.as_str() != account.user_id
-                    || secret.session.meta().device_id.as_str() != account.device_id
-                {
-                    return Err(MatrixCoreError::InvalidSession);
-                }
+                let secret = load_secret(&account, self._access_lock.clone()).await?;
                 let client = build_client(
                     &account.homeserver,
                     &self.store_path(id),
@@ -1660,8 +1653,8 @@ impl AccountManager {
             loaded.stop_owned_tasks().await;
             Some(loaded.client.clone())
         } else {
-            match load_secret(id, self._access_lock.clone()).await {
-                Ok(secret) if secret.version == SECRET_VERSION => {
+            match load_secret(&account, self._access_lock.clone()).await {
+                Ok(secret) => {
                     match build_client(
                         &account.homeserver,
                         &self.store_path(id),
@@ -1687,7 +1680,6 @@ impl AccountManager {
                         }
                     }
                 }
-                Ok(_) => None,
                 Err(_) => {
                     warn!("could not read session for remote logout");
                     None
@@ -5054,8 +5046,10 @@ async fn save_secret(
     .map_err(|e| MatrixCoreError::Keyring(e.to_string()))?
 }
 
-async fn load_secret(id: &str, profile_lock: Arc<fs::File>) -> Result<StoredSecret> {
-    let id = id.to_owned();
+// Both activation and remote logout must validate the saved identity before
+// opening the encrypted store or restoring a session on the selected client.
+async fn load_secret(account: &AccountInfo, profile_lock: Arc<fs::File>) -> Result<StoredSecret> {
+    let id = account.id.clone();
     let payload = tokio::time::timeout(
         Duration::from_secs(30),
         tokio::task::spawn_blocking(move || {
@@ -5075,7 +5069,16 @@ async fn load_secret(id: &str, profile_lock: Arc<fs::File>) -> Result<StoredSecr
     })?
     .map_err(|e| MatrixCoreError::Keyring(e.to_string()))??;
     let payload = Zeroizing::new(payload);
-    serde_json::from_str(&payload).map_err(Into::into)
+    let secret: StoredSecret = serde_json::from_str(&payload)?;
+    let meta = secret.session.meta();
+    if secret.version != SECRET_VERSION
+        || secret.store_passphrase.is_empty()
+        || meta.user_id.as_str() != account.user_id
+        || meta.device_id.as_str() != account.device_id
+    {
+        return Err(MatrixCoreError::InvalidSession);
+    }
+    Ok(secret)
 }
 
 #[cfg(test)]

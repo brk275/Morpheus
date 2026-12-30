@@ -15,6 +15,7 @@ use matrix_sdk::{
 
 const AUTH_ATTEMPT_TTL: Duration = Duration::from_secs(180);
 const PENDING_STORE_MARKER: &str = ".pending-browser-login";
+const PENDING_STORE_VERSION: &[u8] = b"morpheus-pending-v1";
 
 // The untagged Matrix shape deliberately preserves existing version-1 vault
 // entries. OAuth is wrapped so it cannot be mistaken for a Matrix session.
@@ -130,7 +131,7 @@ impl PendingStore {
             .marker
             .as_mut()
             .expect("owned marker was just installed");
-        file.write_all(b"morpheus-pending-v1")?;
+        file.write_all(PENDING_STORE_VERSION)?;
         file.sync_all()?;
         sync_registry_directory(&store.account_dir)?;
         sync_registry_directory(&manager.data_dir.join("accounts"))?;
@@ -222,6 +223,16 @@ fn remove_pending_store_with(
     fs::remove_dir(account_dir)
 }
 
+// Both startup paths read a freshly opened, exclusively locked file.
+// A known prefix alone does not establish ownership of a store.
+fn valid_pending_marker(file: &mut fs::File) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let mut version = [0; PENDING_STORE_VERSION.len()];
+    Ok(file.metadata()?.len() == version.len() as u64
+        && file.read_exact(&mut version).is_ok()
+        && version.as_slice() == PENDING_STORE_VERSION)
+}
+
 /// A valid owned marker on a registered account means its login commit or
 /// marker cleanup was interrupted. Block it before any startup activation.
 /// This recovery reads only files; explicit removal owns all vault cleanup.
@@ -247,12 +258,7 @@ pub(super) fn recover_pending_login_rows(data_dir: &Path, registry: &mut Registr
         marker
             .try_lock()
             .map_err(|_| MatrixCoreError::AccountAccessBusy)?;
-        use std::io::Read as _;
-        let mut version = [0; 19];
-        if marker.metadata()?.len() != 19
-            || marker.read_exact(&mut version).is_err()
-            || &version != b"morpheus-pending-v1"
-        {
+        if !valid_pending_marker(&mut marker)? {
             return Err(MatrixCoreError::AppPasswordUnavailable);
         }
         markers.push(marker);
@@ -298,9 +304,7 @@ pub(super) fn cleanup_pending_stores(data_dir: &Path, registry: &Registry) -> Re
         if file.try_lock().is_err() {
             continue;
         }
-        use std::io::Read as _;
-        let mut version = [0; 19];
-        if file.read(&mut version).ok() != Some(19) || &version != b"morpheus-pending-v1" {
+        if !matches!(valid_pending_marker(&mut file), Ok(true)) {
             continue;
         }
         // The caller's registry snapshot can predate another process's login.
@@ -1223,6 +1227,33 @@ mod tests {
         cleanup_pending_stores(&directory.0, &Registry::default()).unwrap();
         assert!(account_dir.join(PENDING_STORE_MARKER).is_file());
         drop(locked);
+        cleanup_pending_stores(&directory.0, &Registry::default()).unwrap();
+        assert!(!account_dir.exists());
+    }
+
+    #[test]
+    fn pending_store_cleanup_requires_the_exact_locked_marker() {
+        let directory = PrivateTestDir::new();
+        let manager = AccountManager::open(&directory.0).unwrap();
+        let mut pending = PendingStore::new(&manager).unwrap();
+        let account_dir = pending.account_dir.clone();
+        let marker = account_dir.join(PENDING_STORE_MARKER);
+        let payload = pending.path.join("database-fixture");
+        fs::write(&payload, b"keep").unwrap();
+        pending.keep = true;
+        drop(pending);
+
+        for bytes in [
+            b"morpheus-pending-v1-extra".as_slice(),
+            b"morpheus-pending-v",
+            b"morpheus-pending-v2",
+        ] {
+            fs::write(&marker, bytes).unwrap();
+            cleanup_pending_stores(&directory.0, &Registry::default()).unwrap();
+            assert_eq!(fs::read(&marker).unwrap(), bytes);
+            assert_eq!(fs::read(&payload).unwrap(), b"keep");
+        }
+        fs::write(&marker, b"morpheus-pending-v1").unwrap();
         cleanup_pending_stores(&directory.0, &Registry::default()).unwrap();
         assert!(!account_dir.exists());
     }

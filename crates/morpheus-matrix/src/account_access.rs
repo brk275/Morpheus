@@ -2463,6 +2463,74 @@ mod tests {
     }
 
     #[test]
+    fn unloaded_logout_rejects_mismatched_sessions_and_still_removes_locally() {
+        runtime().block_on(async {
+            let directory = TestDirectory::new();
+            let manager = AccountManager::open(&directory.0).unwrap();
+            let mut saved = account();
+            saved.homeserver = "http://127.0.0.1:9".into();
+            let store = manager.store_path(&saved.id);
+            let probe = store.clone();
+            let credential = controlled_removal_credential(&saved.id, move || {
+                // Client construction creates this directory before any network I/O.
+                assert!(!probe.exists());
+            });
+            let entry = vault_entry(KEYRING_SERVICE, &saved.id);
+            let write = |secret: StoredSecret| {
+                entry
+                    .set_password(&serde_json::to_string(&secret).unwrap())
+                    .unwrap();
+            };
+            write(login_secret(&saved));
+            let lock = manager._access_lock.clone();
+            assert!(load_secret(&saved, lock.clone()).await.is_ok());
+
+            let mut old = login_secret(&saved);
+            old.version = SECRET_VERSION.wrapping_add(1);
+            let mut empty = login_secret(&saved);
+            empty.store_passphrase.clear();
+            let mut other_user = saved.clone();
+            other_user.user_id = "@other:example.org".into();
+            let mut other_device = saved.clone();
+            other_device.device_id = "OTHER".into();
+            let user = login_secret(&other_user);
+            let device = login_secret(&other_device);
+            for invalid in [old, empty, user, device] {
+                write(invalid);
+                assert!(matches!(
+                    load_secret(&saved, lock.clone()).await,
+                    Err(MatrixCoreError::InvalidSession)
+                ));
+            }
+
+            let account_dir = store.parent().unwrap();
+            fs::create_dir(account_dir).unwrap();
+            {
+                let mut state = manager.state.lock().await;
+                state.registry.accounts.push(saved.clone());
+                save_registry(&directory.0, &state.registry).unwrap();
+            }
+            assert!(matches!(
+                manager.switch_to(&saved.id).await,
+                Err(MatrixCoreError::InvalidSession)
+            ));
+            assert!(manager.active_account().await.is_none());
+            let result = manager.logout_account(&saved.id).await.unwrap();
+            assert!(!result.remote_logout_succeeded);
+            assert!(manager.accounts().await.is_empty());
+            assert!(!account_dir.exists());
+            assert!(matches!(
+                credential.get_secret(),
+                Err(keyring::Error::NoEntry)
+            ));
+            overrides()
+                .lock()
+                .unwrap()
+                .remove(&(KEYRING_SERVICE.into(), saved.id));
+        });
+    }
+
+    #[test]
     fn selected_logout_removes_only_current_target_and_reports_unconfirmed_remote_logout() {
         runtime().block_on(async {
             let directory = TestDirectory::new();
