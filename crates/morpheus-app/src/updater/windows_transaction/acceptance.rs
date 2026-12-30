@@ -50,12 +50,55 @@ pub(super) fn valid_case(value: &str) -> bool {
 fn env_eq(name: &str, value: &str) -> bool {
     std::env::var(name).ok().as_deref() == Some(value)
 }
-pub(super) fn event_false(value: Option<&serde_json::Value>) -> bool {
-    value.is_some_and(|v| v.as_bool() == Some(false) || v.as_str() == Some("false"))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostContext {
+    owner_id: u64,
+    sender_id: u64,
+    private: bool,
+    inputs: HostInputs,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostInputs {
+    source_revision: String,
+    platform: String,
+    linux_formats: String,
+    appimage_updates: bool,
+    appimage_capture: bool,
+    source_bundle: bool,
+    native_updates: bool,
+}
+
+pub(super) fn valid_context(raw: &str, revision: &str) -> bool {
+    let Ok(context) = serde_json::from_str::<HostContext>(raw) else {
+        return false;
+    };
+    let inputs = context.inputs;
+    context.owner_id > 0
+        && context.owner_id == context.sender_id
+        && !context.private
+        && revision.len() == 40
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && revision.bytes().any(|b| b != b'0')
+        && inputs.source_revision == revision
+        && inputs.platform == "windows"
+        && inputs.linux_formats == "appimage"
+        && inputs.native_updates
+        && !inputs.appimage_updates
+        && !inputs.appimage_capture
+        && !inputs.source_bundle
+}
+
 fn guard() -> Result<(), UpdateError> {
+    step(40);
     require(NONCE.len() == 32 && NONCE.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    step(80);
     require(option_env!("MORPHEUS_PACKAGE_FORMAT") == Some("nsis-payload-v2"))?;
+    step(81);
     for (name, value) in [
         ("GITHUB_ACTIONS", "true"),
         ("RUNNER_ENVIRONMENT", "github-hosted"),
@@ -68,28 +111,24 @@ fn guard() -> Result<(), UpdateError> {
     ] {
         require(env_eq(name, value))?;
     }
+    step(82);
     require(
         std::env::var("ImageOS")
             .ok()
             .is_some_and(|v| matches!(v.as_str(), "win25" | "win25-vs2026")),
     )?;
-    let event = std::env::var_os("GITHUB_EVENT_PATH").ok_or(UpdateError::InvalidConfiguration)?;
-    let event: serde_json::Value =
-        serde_json::from_slice(&native::read(Path::new(&event), 1024 * 1024)?)
-            .map_err(|_| UpdateError::InvalidConfiguration)?;
-    let owner = event
-        .pointer("/repository/owner/id")
-        .and_then(|v| v.as_u64());
-    require(
-        owner.is_some_and(|n| n > 0)
-            && owner == event.pointer("/sender/id").and_then(|v| v.as_u64())
-            && event.pointer("/repository/private") == Some(&serde_json::Value::Bool(false))
-            && event
-                .pointer("/inputs/platform")
-                .and_then(|v| v.as_str())
-                .is_some_and(|v| matches!(v, "windows" | "all"))
-            && event_false(event.pointer("/inputs/source_bundle")),
-    )
+    step(83);
+    let raw = std::env::var("MORPHEUS_WINDOWS_UPDATE_CONTEXT")
+        .map_err(|_| UpdateError::InvalidConfiguration)?;
+    require(raw.is_ascii() && (1..=4096).contains(&raw.len()))?;
+    step(84);
+    let expected = option_env!("MORPHEUS_WINDOWS_UPDATE_CONTEXT_SHA256")
+        .ok_or(UpdateError::InvalidConfiguration)?;
+    require(hash(raw.as_bytes()) == expected)?;
+    step(85);
+    let revision = std::env::var("MORPHEUS_PACKAGE_SOURCE_REVISION")
+        .map_err(|_| UpdateError::InvalidConfiguration)?;
+    require(valid_context(&raw, &revision))
 }
 // Only this compile-time actor reports a closed phase as its exit code.
 // No path, event data, credential, command line or error text is emitted.
@@ -103,7 +142,6 @@ impl Plan {
     fn load() -> Result<Self, UpdateError> {
         // No installed path, registry key or child process is touched before
         // owner/standard-host, immutable-plan, nonce and private-root admission.
-        step(40);
         guard()?;
         step(41);
         let path =
@@ -382,8 +420,11 @@ pub(crate) fn dispatch() -> Result<(), UpdateError> {
 }
 
 fn dispatch_inner() -> Result<(), UpdateError> {
-    let plan = Plan::load()?;
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.len() == 1 && args[0] == "--morpheus-windows-qa-host" {
+        return guard();
+    }
+    let plan = Plan::load()?;
     match args.first().and_then(|a| a.to_str()) {
         Some("--morpheus-windows-qa-stage") if args.len() == 1 => stage(&plan),
         Some("--morpheus-windows-qa-probe") if args.len() == 1 => {

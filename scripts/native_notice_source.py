@@ -330,7 +330,7 @@ def write_new(path, data):
         stream.write(data); stream.flush(); os.fsync(stream.fileno())
 
 
-def guard(environment, system=sys.platform):
+def guard_host(environment, system):
     _notice_phase("guard")
     require(system in {"darwin", "win32"} and sys.version_info >= (3,12))
     for key, value in {"GITHUB_ACTIONS":"true", "RUNNER_ENVIRONMENT":"github-hosted",
@@ -342,6 +342,10 @@ def guard(environment, system=sys.platform):
     # Windows; the plain dict no longer has os.environ's case-insensitive lookup.
     image_key = "ImageOS" if system == "darwin" else "IMAGEOS"
     require(environment.get(image_key) in ({"macos15", "macos26"} if system == "darwin" else {"win25", "win25-vs2026"}))
+
+
+def guard(environment, system=sys.platform):
+    guard_host(environment, system)
     _notice_phase("event_payload")
     # This control metadata comes from the immutable main workflow's GitHub
     # context, not a source/archive file or the shared hosted TEMP event file.
@@ -377,6 +381,7 @@ def guard(environment, system=sys.platform):
              ("win32","AMD64"):"windows-x64"}.get((system,platform.machine()))
     require(label is not None and sum(item["label"] == label for item in selected["include"]) == 1
             and not boolean(inputs.get("source_bundle")))
+    return context
 
 
 def lock_git_sources(packages):
@@ -722,7 +727,7 @@ def fetch_export(root, files, identity):
     return target
 
 def prepare(environment, scanner):
-    guard(environment)
+    context = guard(environment)
     root = owned_source_root(environment)
     # Only the immutable workflow controller creates/reserves this root. Never
     # reuse a partial acquisition or infer output destinations from borrowed data.
@@ -778,6 +783,11 @@ def prepare(environment, scanner):
                 "owned_processes_stopped":not commands.cleanup_failed,
                 "distribution_ready":False},sort_keys=True).encode()+b"\n")
     require(success and scanned and commands.logs_complete and not commands.cleanup_failed)
+    if os.name == "nt" and context["inputs"]["native_updates"] is True:
+        # Only the validated selector and public owner IDs from the trusted
+        # workflow survive to the next step. Never copy the full event.
+        require(owned_source_root(environment) == root)
+        write_new(root/"update-context.json", json.dumps(context, sort_keys=True).encode("ascii"))
     print(json.dumps({"check":"native_notice_sources","prepared":True,"distribution_ready":False},sort_keys=True))
 
 

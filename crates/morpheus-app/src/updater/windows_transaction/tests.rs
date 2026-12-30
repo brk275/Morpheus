@@ -219,24 +219,41 @@ fn shipping_windows_supervisor_admission_is_closed_before_any_path_access() {
 
 #[cfg(morpheus_windows_update_acceptance)]
 #[test]
-fn private_windows_acceptance_uses_closed_case_and_explicit_false_input_contracts() {
+fn private_windows_acceptance_requires_an_exact_public_update_selection() {
     for value in ["discard", "upgrade", "interrupted-marker"] {
         assert!(acceptance::valid_case(value));
     }
     for value in ["", "../upgrade", "UPGRADE", "upgrade\n", "untrusted-case"] {
         assert!(!acceptance::valid_case(value));
     }
-    assert!(acceptance::event_false(Some(&serde_json::json!(false))));
-    assert!(acceptance::event_false(Some(&serde_json::json!("false"))));
-    for value in [
-        serde_json::json!(null),
-        serde_json::json!(0),
-        serde_json::json!(true),
-        serde_json::json!("False"),
+    let revision = "a".repeat(40);
+    let context = serde_json::json!({
+        "owner_id": 7, "sender_id": 7, "private": false,
+        "inputs": {
+            "platform": "windows", "linux_formats": "appimage", "native_updates": true,
+            "appimage_capture": false, "appimage_updates": false, "source_bundle": false,
+            "source_revision": revision,
+        }
+    });
+    let valid = |v: &serde_json::Value| acceptance::valid_context(&v.to_string(), &revision);
+    assert!(valid(&context));
+    let other = "b".repeat(40);
+    assert!(!acceptance::valid_context(&context.to_string(), &other));
+    for (field, value) in [
+        ("/owner_id", serde_json::json!(0)),
+        ("/sender_id", serde_json::json!(8)),
+        ("/private", serde_json::json!(true)),
+        ("/inputs/platform", serde_json::json!("all")),
+        ("/inputs/native_updates", serde_json::json!(false)),
+        ("/inputs/source_bundle", serde_json::json!("false")),
+        ("/inputs/source_bundle", serde_json::json!(0)),
+        ("/inputs/source_bundle", serde_json::json!(null)),
+        ("/inputs/source_bundle", serde_json::json!(true)),
     ] {
-        assert!(!acceptance::event_false(Some(&value)));
+        let mut bad = context.clone();
+        *bad.pointer_mut(field).unwrap() = value;
+        assert!(!valid(&bad));
     }
-    assert!(!acceptance::event_false(None));
 }
 
 #[test]

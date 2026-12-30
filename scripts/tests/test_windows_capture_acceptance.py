@@ -610,6 +610,7 @@ class InstalledWindowsUpdateTests(unittest.TestCase):
             original={"PATH":"original", "GIT_CONFIG_GLOBAL":"nul", "RUSTUP_HOME":str(rustup)}
             selected={"PATH":"protected-msvc-first", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER":"protected-link.exe"}
             commands=update.Commands(root,original)
+            commands.host_context = "synthetic-context"
             job=Mock()
             log=commands.logs/"0001.log";log.write_bytes(b"synthetic compiler output")
             def private_directory(path,**options):Path(path).mkdir(**options);return Path(path)
@@ -638,6 +639,9 @@ class InstalledWindowsUpdateTests(unittest.TestCase):
             self.assertEqual(invocation.args[2]["PATH"],"protected-msvc-first")
             self.assertEqual(invocation.args[2]["MORPHEUS_WINDOWS_UPDATE_ACCEPTANCE_BUILD"],"a"*32)
             self.assertEqual(invocation.args[2]["MORPHEUS_PACKAGE_FORMAT"],"nsis-payload-v2")
+            self.assertEqual(invocation.args[2]["MORPHEUS_WINDOWS_UPDATE_CONTEXT_SHA256"],
+                             update.hashlib.sha256(b"synthetic-context").hexdigest())
+            self.assertNotIn(update.HOST_CONTEXT, invocation.args[2])
             self.assertEqual(invocation.args[3],source)
             waited.assert_called_once_with(job,10,3600)
             job.close.assert_called_once_with()
@@ -1230,35 +1234,64 @@ class InstalledWindowsUpdateTests(unittest.TestCase):
             self.assertEqual(commands.sequence, 1)
             self.assertEqual(len(list(commands.logs.iterdir())), 1)
 
-    def hosted(self, event):
-        return {"GITHUB_ACTIONS":"true", "RUNNER_ENVIRONMENT":"github-hosted", "RUNNER_OS":"Windows",
-                "GITHUB_REPOSITORY":"brk275/Morpheus", "GITHUB_REF":"refs/heads/main",
-                "GITHUB_EVENT_NAME":"workflow_dispatch", "GITHUB_ACTOR":"brk275",
-                "GITHUB_TRIGGERING_ACTOR":"brk275", "IMAGEOS":"win25", "GITHUB_EVENT_PATH":str(event)}
-
     def test_installed_update_requires_public_owner_manual_standard_windows_selection(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            event = Path(temporary) / "event.json"
-            value = {"repository":{"owner":{"id":7},"private":False}, "sender":{"id":7},
-                     "inputs":{"platform":"windows","source_bundle":False}}
-            event.write_text(json.dumps(value))
-            environment = self.hosted(event)
-            update.guard(environment,"win32")
-            for name in environment:
-                bad = dict(environment); bad.pop(name)
-                with self.subTest(missing=name), self.assertRaises((update.Failure,KeyError)):
+        env = {"GITHUB_ACTIONS":"true", "RUNNER_ENVIRONMENT":"github-hosted", "RUNNER_OS":"Windows",
+               "GITHUB_REPOSITORY":"brk275/Morpheus", "GITHUB_REF":"refs/heads/main",
+               "GITHUB_EVENT_NAME":"workflow_dispatch", "GITHUB_ACTOR":"brk275",
+               "GITHUB_TRIGGERING_ACTOR":"brk275", "IMAGEOS":"win25",
+               "MORPHEUS_PACKAGE_SOURCE_REVISION":"a"*40, "GITHUB_SHA":"b"*40}
+        inputs = {"platform":"windows", "linux_formats":"appimage", "native_updates":True,
+                  "source_revision":"a"*40, "appimage_updates":False,
+                  "appimage_capture":False, "source_bundle":False}
+        context = {"owner_id":7, "sender_id":7, "private":False, "inputs":inputs}
+        root = Path("reserved")
+        raw = json.dumps(context)
+        with (patch.object(update.notice_source,"owned_source_root",return_value=root),
+              patch.object(update.notice_source.S,"read_owned",return_value=raw.encode()) as read,
+              patch.object(update.notice_source.platform,"machine",return_value="AMD64")):
+            self.assertEqual(update.guard(env, "win32"), raw)
+            read.assert_called_once_with(root/"update-context.json",4096,private=True)
+            for name in env:
+                bad = dict(env); bad.pop(name)
+                with self.subTest(missing=name), self.assertRaises((update.Failure,ValueError)):
                     update.guard(bad,"win32")
-            for change in ({"repository":{"owner":{"id":7},"private":True}}, {"sender":{"id":8}},
-                           {"inputs":{"platform":"linux","source_bundle":False}},
-                           {"inputs":{"platform":"windows","source_bundle":True}}):
-                event.write_text(json.dumps(value | change))
-                with self.subTest(change=change), self.assertRaises(update.Failure):
-                    update.guard(environment,"win32")
-            event.write_text(json.dumps(value))
+            for change in ({"private":True}, {"sender_id":8}, {"owner_id":True},
+                           {"inputs":inputs|{"platform":"linux"}}, {"inputs":inputs|{"source_bundle":True}},
+                           {"inputs":inputs|{"native_updates":False}}, {"inputs":inputs|{"native_updates":"true"}},
+                           {"inputs":inputs|{"source_revision":"b"*40}}):
+                read.return_value = json.dumps(context | change).encode()
+                with self.subTest(change=change), self.assertRaises((update.Failure,ValueError)):
+                    update.guard(env | {"MORPHEUS_NATIVE_PACKAGE_CONTEXT":raw},"win32")
+            read.return_value = raw.encode()
             for platform in ("darwin","linux"):
-                with self.assertRaises(update.Failure): update.guard(environment,platform)
+                with self.assertRaises(update.Failure): update.guard(env,platform)
+            with self.assertRaises(ValueError):
+                update.guard(env | {"RUNNER_ENVIRONMENT":"self-hosted"},"win32")
+
+    @patch.object(update.notice_source, "checked")
+    def test_installed_update_preflight_verifies_bytes_before_host_dispatch(self, private_check):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            binary = root/"fixture.exe"
+            binary.write_bytes(b"synthetic bytes")
+            binary.chmod(0o600)
+            commands = Mock(root=root, host_context="synthetic-context", failed_command=None)
             with self.assertRaises(update.Failure):
-                update.guard(environment | {"RUNNER_ENVIRONMENT":"self-hosted"},"win32")
+                update.preflight(commands, binary, "a"*64)
+            commands.run.assert_not_called()
+            commands.run.side_effect = update.Failure()
+            commands.failed_command = (root/"private", 84, 0)
+            with self.assertRaises(update.Failure):
+                update.preflight(commands, binary, update.digest(binary))
+            commands.run.assert_called_once_with([binary,"--morpheus-windows-qa-host"],
+                environment={update.HOST_CONTEXT:"synthetic-context"},cwd=root,seconds=30)
+            private_check.assert_called_with(binary, private=True)
+            self.assertEqual(commands.build_substage, "host_digest")
+            self.assertEqual(commands.actor_step, "host_digest")
+            private_check.side_effect = ValueError("untrusted")
+            with self.assertRaises(ValueError):
+                update.preflight(commands, binary, update.digest(binary))
+            self.assertEqual(commands.run.call_count, 1)
 
     def test_build_home_longpaths_is_fixed_private_idempotent_and_keeps_ambient_git_disabled(self):
         class HostOS:

@@ -1822,7 +1822,9 @@ class NativeSourceAcquisitionTests(unittest.TestCase):
             revision="a"*40;repository=root/"workspace.git";tree="b"*40
             commands=mock.Mock(cleanup_failed=False,logs_complete=True)
             commands.run.side_effect=[b"cargo 1.99.0 fixture\n",b"rustc 1.99.0 fixture\n",b""]
-            with mock.patch.object(acquisition,"os",WindowsOS()),mock.patch.object(acquisition,"guard"), \
+            selected = {"owner_id":7, "sender_id":7, "private":False,
+                        "inputs":{"native_updates":True, "source_revision":revision}}
+            with mock.patch.object(acquisition,"os",WindowsOS()),mock.patch.object(acquisition,"guard",return_value=selected), \
                     mock.patch.object(acquisition,"owned_source_root",return_value=root), \
                     mock.patch.object(acquisition,"checked",side_effect=lambda path,**kwargs:Path(path)), \
                     mock.patch.object(acquisition.N,"read_regular",return_value=b"scanner"), \
@@ -1846,6 +1848,7 @@ class NativeSourceAcquisitionTests(unittest.TestCase):
             inventory.assert_called_once_with(root)
             commands.scan.assert_called_once_with(parent/"scanner")
             self.assertTrue(json.loads((root/"state.json").read_text())["prepared"])
+            self.assertEqual(json.loads((root/"update-context.json").read_text()), selected)
 
 
     def test_owned_readonly_cleanup_clears_only_attribute_and_closes_handle_before_single_retry(self):

@@ -54,22 +54,23 @@ def require(value):
     if not value:
         raise Failure()
 
-def boolean(value, expected):
-    return value is expected or type(value) is str and value == str(expected).lower()
+HOST_CONTEXT = "MORPHEUS_WINDOWS_UPDATE_CONTEXT"
+
 
 def guard(environment, platform=sys.platform):
     require(platform == "win32")
-    for name, value in {"GITHUB_ACTIONS":"true", "RUNNER_ENVIRONMENT":"github-hosted", "RUNNER_OS":"Windows",
-        "GITHUB_REPOSITORY":"brk275/Morpheus", "GITHUB_REF":"refs/heads/main", "GITHUB_EVENT_NAME":"workflow_dispatch",
-        "GITHUB_ACTOR":"brk275", "GITHUB_TRIGGERING_ACTOR":"brk275"}.items():
-        require(environment.get(name) == value)
-    require(environment.get("IMAGEOS") in {"win25", "win25-vs2026"})
-    event = json.loads(read(Path(environment["GITHUB_EVENT_PATH"]), 1024 * 1024))
-    owner = event.get("repository", {}).get("owner", {}).get("id")
-    require(type(owner) is int and owner > 0 and event.get("sender", {}).get("id") == owner
-            and event.get("repository", {}).get("private") is False
-            and event.get("inputs", {}).get("platform") in {"windows", "all"}
-            and boolean(event.get("inputs", {}).get("source_bundle"), False))
+    notice_source.guard_host(environment, platform)
+    # The event in hosted TEMP is not an application-owned private file.
+    # Re-admit the exact workflow selector in the reserved source tree.
+    root = notice_source.owned_source_root(environment)
+    data = notice_source.S.read_owned(root/"update-context.json", 4096, private=True)
+    raw = data.decode("ascii")
+    context = notice_source.guard(dict(environment, MORPHEUS_NATIVE_PACKAGE_CONTEXT=raw), system=platform)
+    require(context["inputs"]["native_updates"] is True
+            and context["inputs"]["platform"] == "windows"
+            and context["inputs"]["source_revision"] == environment.get("MORPHEUS_PACKAGE_SOURCE_REVISION"))
+    return raw
+
 
 def checked(path, *, directory=False):
     path = Path(path)
@@ -116,7 +117,7 @@ def private_environment(environment, home):
         "VCINSTALLDIR", "VSINSTALLDIR", "VCTOOLSINSTALLDIR", "WINDOWSSDKDIR", "WINDOWSSDKVERSION",
         "UNIVERSALCRTSDKDIR", "UCRTVERSION", "CARGO_HOME", "RUSTUP_HOME", "RUNNER_TEMP", "IMAGEOS",
         "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "RUNNER_OS", "GITHUB_REPOSITORY", "GITHUB_REF",
-        "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH", "GITHUB_SHA", "GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR",
+        "GITHUB_EVENT_NAME", "GITHUB_SHA", "GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR",
         "MORPHEUS_PACKAGE_SOURCE_REVISION"}
     result = {k:v for k,v in environment.items() if k in names}
     # Preserve actual fresh-host toolchain locations before replacing HOME.
@@ -385,7 +386,10 @@ class Commands:
 # messages, arguments, paths, fixture keys or transaction contents here.
 _FAILURE_STAGES = frozenset(("source-export", "build-old", "build-new", "signing", *CASES))
 _BUILD_SUBSTAGES = frozenset(("unavailable", "source_export", "notices_prepare", "cargo_build",
-                             "payload", "config", "producer", "cargo_packager"))
+                             "payload", "config", "producer", "cargo_packager", "preflight"))
+_HOST_STEPS = {40:"host", 80:"host_format", 81:"host_environment", 82:"host_image",
+               83:"host_context", 84:"host_digest", 85:"host_selection"}
+_BUILD_SUBSTAGES |= frozenset(_HOST_STEPS.values())
 
 
 
@@ -397,7 +401,7 @@ _ACTOR_STEPS = dict(enumerate(("host", "plan_input", "directories", "plan_read",
                                "folder_name", "file_name", "root_file", "resource_file", "complete_set",
                                "marker_recheck", "missing_license", "missing_mpl", "missing_symphonia",
                                "missing_exe", "missing_theme", "missing_text", "missing_json",
-                               "missing_marker", "missing_uninstaller"), 40))
+                               "missing_marker", "missing_uninstaller"), 40)) | _HOST_STEPS
 _CLEANUP_GUARDS = {"walk", "inventory", "compiler_link", "compiler_scope", "release_count", "bridge_count",
                    "compiler_identity", "compiler_handle", "directory_denied", "listing_denied", "writable_denied", "fixture_link", "compiler_reparse"}
 
@@ -444,7 +448,7 @@ def gate_failure_diagnostic(commands, stage, cleanup_phase, scanned, cleaned, cl
     if scanned is True and cleaned is True:
         return None
     actor = getattr(commands, "actor_step", None)
-    if type(actor) is not str or actor not in _ACTOR_STEPS.values() or not scanned or stage not in CASES:
+    if type(actor) is not str or actor not in _ACTOR_STEPS.values() or not scanned or stage not in (*CASES, "build-old", "build-new"):
         actor = None
     command = getattr(commands, "command_phase", None)
     close = getattr(commands, "close_state", None)
@@ -612,6 +616,21 @@ def instrumented_entry(data, nonce):
     return identity
 
 
+def preflight(commands, binary, expected):
+    """Run only the host admission path of the nonce-verified synthetic actor."""
+    commands.build_substage = "preflight"
+    notice_source.checked(binary, private=True)
+    require(digest(binary) == expected)
+    try:
+        commands.run([binary, "--morpheus-windows-qa-host"], environment={HOST_CONTEXT:commands.host_context},
+                     cwd=commands.root, seconds=30)
+    except Failure:
+        if commands.failed_command is not None:
+            commands.build_substage = _HOST_STEPS.get(commands.failed_command[1], "preflight")
+            commands.actor_step = _HOST_STEPS.get(commands.failed_command[1])
+        raise
+
+
 def build(commands, source, archive, version, nonce, label, cargo, notice_bundle, notice_receipt, reviewed):
     commands.build_substage = "source_export"
     exported,proof = export_source(commands,source,archive,version,label)
@@ -636,13 +655,18 @@ def build(commands, source, archive, version, nonce, label, cargo, notice_bundle
     commands.build_substage = "config"
     environment = msvc_build_environment(commands.environment)
     environment.update(MORPHEUS_WINDOWS_UPDATE_ACCEPTANCE_BUILD=nonce, MORPHEUS_PACKAGE_FORMAT="nsis-payload-v2")
+    environment["MORPHEUS_WINDOWS_UPDATE_CONTEXT_SHA256"] = hashlib.sha256(commands.host_context.encode("ascii")).hexdigest()
     commands.build_substage = "cargo_build"
     commands.compile_app(cargo,exported,target,environment)
     commands.build_substage = "payload"
     require(revision.verify_versioned_export(exported,archive,version) == proof)
     binary = exported/"target/release/morpheus-app.exe"
     binary.parent.mkdir(parents=True); shutil.copyfile(target/"release/morpheus-app.exe",binary)
-    identity = instrumented_entry(read(binary,LIMIT),nonce); require(identity["version"] == version)
+    data = read(binary, LIMIT)
+    identity = instrumented_entry(data, nonce); require(identity["version"] == version)
+    expected = hashlib.sha256(data).hexdigest()
+    del data
+    preflight(commands, binary, expected)
     output = commands.root/(label+"-package"); output.mkdir()
     commands.build_substage = "config"
     config = package.package_config(exported,"win32")
@@ -656,8 +680,9 @@ def build(commands, source, archive, version, nonce, label, cargo, notice_bundle
     commands.build_substage = "payload"
     setups = list(output.glob("*.exe")); require(len(setups)==1)
     final = output/payload.name; shutil.copyfile(payload,final)
+    require(digest(binary) == expected)
     return {"setup":checked(setups[0]),"payload":checked(final),"identity":identity,
-        "executable_sha256":digest(binary),"setup_sha256":digest(setups[0]),"payload_sha256":digest(final),"source":proof}
+        "executable_sha256":expected,"setup_sha256":digest(setups[0]),"payload_sha256":digest(final),"source":proof}
 
 def absent_registry():
     import winreg as W
@@ -946,6 +971,7 @@ def run_case(commands, case_name, old, new, nonce, signatures):
         if os.name == "nt":
             plan = actor_plan_windows_paths(plan)
         environment=actor_environment(case,plan,base)
+        environment[HOST_CONTEXT] = commands.host_context
         job=capture.WindowsJob()
         try:
             handle,_=commands.start(job,[install/"morpheus-app.exe","--morpheus-windows-qa-stage"],environment,cwd=case)
@@ -1199,7 +1225,7 @@ def remove_owned_workspace(workspace, workspace_identity, root, identity, *, dea
 
 
 def execute(args):
-    guard(os.environ)
+    context = guard(os.environ)
     require(args.execute_on_free_hosted_runner)
     source=checked(args.source,directory=True)
     reviewed=revision.verify_checkout(source,revision.expected_revision(os.environ))
@@ -1214,6 +1240,7 @@ def execute(args):
         # only this synthetic child's temporary parent becomes privately owned.
         environment["RUNNER_TEMP"]=str(workspace)
         commands=Commands(root,environment)
+        commands.host_context = context
     except BaseException:
         try:remove_unused_workspace(workspace,workspace_identity)
         except BaseException:pass  # No child exists; retain any unexpected private tree.
