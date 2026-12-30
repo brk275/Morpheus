@@ -217,7 +217,10 @@ impl Plan {
         let bytes = serde_json::to_vec(&serde_json::json!({"schema":1, "nonce":self.nonce,
             "case":self.case, "phase":phase, "version":identity.version, "cohort":identity.persistence}))
             .map_err(|_| UpdateError::RecoveryRequired)?;
-        native::write_new(&self.root.join(name), &bytes)
+        // The controller polls while the writer is still alive. Publish only
+        // after the exclusive writer has flushed and closed the entire fact.
+        let temporary = native::journal_temp(&self.root, &bytes)?;
+        native::publish_new(&self.root.join(name), &temporary)
     }
 }
 fn session() -> Result<WindowsSession, UpdateError> {

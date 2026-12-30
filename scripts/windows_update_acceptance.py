@@ -398,8 +398,8 @@ _ACTOR_STEPS = dict(enumerate(("host", "plan_input", "directories", "plan_read",
                                "marker_recheck", "missing_license", "missing_mpl", "missing_symphonia",
                                "missing_exe", "missing_theme", "missing_text", "missing_json",
                                "missing_marker", "missing_uninstaller"), 40))
-_CLEANUP_GUARDS = {"walk", "inventory", "compiler_link", "compiler_scope", "compiler_count",
-                   "compiler_identity", "fixture_link", "compiler_reparse"}
+_CLEANUP_GUARDS = {"walk", "inventory", "compiler_link", "compiler_scope", "release_count", "bridge_count",
+                   "compiler_identity", "compiler_handle", "fixture_link", "compiler_reparse"}
 
 
 def _cleanup_refusal_diagnostic(error):
@@ -943,7 +943,11 @@ def run_case(commands, case_name, old, new, nonce, signatures):
             elif case_name=="upgrade":
                 await_file(case/"trial.json",job)
                 fact(case,"trial.json","committed-before-store",new["identity"],nonce)
-                write_new(case/"release-trial",nonce.encode())
+                # Windows rename refuses replacement. The trial must never see
+                # a partially written release token or an open exclusive writer.
+                pending = case / "release-trial.pending"
+                write_new(pending, nonce.encode())
+                pending.rename(case / "release-trial")
             commands.empty(job,90)
         finally:
             commands.close_job(job)
@@ -1006,8 +1010,9 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
 
     count=0
     captured_links=[]
-    # Independent budgets for per-build output and 28 desktop bridge pairs + cxx.h.
-    budgets = {"release": 64, "cxxbridge": 57}
+    # Both the old and new release builds share this target. Keep a separate
+    # bound for shared bridge outputs and for each build's generated links.
+    budgets = {"release": 2 * 64, "cxxbridge": 57}
     profile=root/"tools-home/home"
     for directory, dirs, files in inventory():
         for name in dirs+files:
@@ -1027,7 +1032,7 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
                 if group not in budgets:
                     raise CleanupGuard("compiler_scope")
                 if budgets[group] == 0:
-                    raise CleanupGuard("compiler_count")
+                    raise CleanupGuard("release_count" if group == "release" else "bridge_count")
                 budgets[group] -= 1
                 token = (info.st_dev, info.st_ino, info.st_birthtime_ns, info.st_mtime_ns,
                          info.st_file_attributes, info.st_reparse_tag, info.st_nlink, info.st_size)
@@ -1052,8 +1057,11 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
         security=notice_source.S.windows_security()
         for path,token in captured_links:
             if compiler:
-                security.unlink_compiler_symlink(workspace, workspace_identity, root, identity,
-                                                 path, token, deadline=deadline)
+                try:
+                    security.unlink_compiler_symlink(workspace, workspace_identity, root, identity,
+                                                     path, token, deadline=deadline)
+                except ValueError:
+                    raise CleanupGuard("compiler_handle") from None
             else:
                 security.unlink_private_profile_junction(workspace,workspace_identity,root,identity,
                                                          path,token,deadline=deadline)
