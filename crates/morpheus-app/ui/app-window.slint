@@ -13272,7 +13272,7 @@ export component AppWindow inherits Window {
                     background: account.index == root.active-account-index ? root.hover : root.control-fill(self.has-hover, self.has-pressed, transparent);
                     focus-color: root.accent;
                     cancel-on-escape: true;
-                    label: "Switch to " + account.name + ", " + account.handle;
+                    label: (root.call-connected && account.index == root.active-account-index ? "Current account, " : "Switch to ") + account.name + ", " + account.handle;
                     enabled: !root.account-switch-pending;
                     // Repeater children become focusable after initialization; defer one tick.
                     Timer {
@@ -13282,7 +13282,10 @@ export component AppWindow inherits Window {
                     }
                     cancelled => { root.account-menu-open = false; account-trigger.focus(); }
                     activated => {
-                        if root.call-connected {
+                        if root.call-connected && account.index == root.active-account-index {
+                            root.account-menu-open = false;
+                            account-trigger.focus();
+                        } else if root.call-connected && !root.live-session {
                             CallBar.withdraw();
                             MatrixLink.withdraw(); UnreadNavigation.withdraw-jump();
                             IdentityWarnings.withdraw(); ThreadBrowser.withdraw();
@@ -13290,9 +13293,10 @@ export component AppWindow inherits Window {
                             root.leave-call-dialog = true;
                             root.account-menu-open = false;
                         } else {
+                            // The live callback captures the target and call before asking to leave.
                             root.switch-account(account.index);
                             root.account-menu-open = false;
-                            account-trigger.focus();
+                            if !root.leave-call-dialog { account-trigger.focus(); }
                         }
                     }
                     HorizontalLayout {
@@ -15467,7 +15471,7 @@ export component AppWindow inherits Window {
                         vertical-stretch: 1; horizontal-scrollbar-policy: always-off;
                         VerticalLayout {
                             width: manage-body-scroll.visible-width; spacing: 12px; alignment: start; vertical-stretch: 0;
-                            Text { text: "Separate aliases, one app. Open an account or remove it directly from this device."; color: root.muted; font-size: 12px * root.text-scale; wrap: word-wrap; vertical-stretch: 0; }
+                            Text { text: root.call-connected ? "Leave the call before switching or removing accounts." : "Separate aliases, one app. Open an account or remove it directly from this device."; color: root.muted; font-size: 12px * root.text-scale; wrap: word-wrap; vertical-stretch: 0; }
                             manage-add := TextAction {
                                 reveal-full-control: true;
                                 height: 40px * root.text-scale; vertical-stretch: 0;
@@ -15501,7 +15505,7 @@ export component AppWindow inherits Window {
                                             TextAction {
                                 reveal-full-control: true;
                                                 height: 36px * root.text-scale; vertical-stretch: 0;
-                                                text: root.app-password-enabled ? "Unlock" : "Open"; enabled: !account.removal-pending && !root.account-switch-pending;
+                                                text: root.app-password-enabled ? "Unlock" : "Open"; enabled: !account.removal-pending && !root.account-switch-pending && !root.call-connected;
                                                 label: "Open " + account.handle;
                                                 ink: root.ink; muted: root.muted; surface: root.panel; hover-surface: root.hover; outline: root.divider; text-scale: root.text-scale;
                                                 activated => { root.activate-saved-account(account.id); }
@@ -15510,7 +15514,7 @@ export component AppWindow inherits Window {
                                 reveal-full-control: true;
                                                 height: 36px * root.text-scale; vertical-stretch: 0;
                                                 text: account.removal-pending ? "Retry removal" : "Remove"; label: "Remove " + account.handle + " from this app";
-                                                enabled: !root.account-switch-pending;
+                                                enabled: !root.account-switch-pending && !root.call-connected;
                                                 ink: root.ink; muted: root.muted; surface: root.panel; hover-surface: root.hover; outline: root.divider; text-scale: root.text-scale;
                                                 activated => { root.remove-saved-account(account.id); }
                                             }

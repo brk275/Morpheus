@@ -102,16 +102,17 @@ impl AccountAccessUi {
             if access.busy.load(Ordering::Acquire) {
                 return;
             }
-            let label = access
-                .ui
-                .upgrade()
-                .and_then(|ui| {
-                    ui.get_saved_accounts()
-                        .iter()
-                        .find(|a| a.id == id)
-                        .map(|a| a.handle.to_string())
-                })
-                .unwrap_or_default();
+            let Some(ui) = access.ui.upgrade() else {
+                return;
+            };
+            if ui.get_call_connected() {
+                ui.set_account_access_notice("Leave the call before removing an account.".into());
+                return;
+            }
+            let Some(account) = ui.get_saved_accounts().iter().find(|a| a.id == id) else {
+                return;
+            };
+            let label = account.handle.to_string();
             access.open(Action::Remove(id.to_string()), None, label);
         });
         let access = this.clone();
@@ -354,6 +355,17 @@ impl AccountAccessUi {
 
     fn submit(self: &Arc<Self>, current: Zeroizing<String>, new: Zeroizing<String>) {
         if self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let removing = matches!(
+            self.pending.lock().unwrap().as_ref().map(|p| &p.action),
+            Some(Action::Remove(_))
+        );
+        if removing && !(self.can_change)() {
+            self.busy.store(false, Ordering::Release);
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_access_error("Leave the call before removing an account.".into());
+            }
             return;
         }
         let generation = self.generation.load(Ordering::Acquire);

@@ -4728,6 +4728,86 @@ async fn assert_switch_readiness(
     choice.accessible_action(&AccessibilityAction::Default);
     assert_eq!(activations.get(), 1);
     ui.set_account_menu_open(false);
+    settle(ui).await;
+
+    // The checked account stays reachable by keyboard. Selecting it must
+    // dismiss the menu without asking to leave or retrying a paused queue.
+    let active = ui.get_active_account_index();
+    let local = ui.get_active_account_local_id();
+    let was_live = ui.get_live_session();
+    ui.set_live_session(true);
+    ui.set_active_account_index(7);
+    ui.set_active_account_local_id("current".into());
+    ui.set_account_options(ModelRc::new(VecModel::from(vec![
+        crate::AccountOption {
+            index: 7,
+            local_id: "current".into(),
+            name: "Casey".into(),
+            handle: "@casey:example.org".into(),
+            ..Default::default()
+        },
+        crate::AccountOption {
+            index: 0,
+            local_id: "presentation-only".into(),
+            name: "Rowan".into(),
+            handle: "@rowan:example.org".into(),
+            ..Default::default()
+        },
+    ])));
+    ui.set_call_connected(true);
+    ui.set_account_menu_open(true);
+    settle(ui).await;
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(2));
+    assert!(focused_control_has_label(
+        ui,
+        "Current account, Casey, @casey:example.org"
+    ));
+    key(ui, Key::Return);
+    assert!(!ui.get_account_menu_open());
+    assert!(!ui.get_leave_call_dialog());
+    assert!(ui.get_call_connected());
+    assert_eq!(activations.get(), 1);
+    key(ui, Key::Return);
+    settle(ui).await;
+    assert!(ui.get_account_menu_open());
+    control_with_label(ui, label).accessible_action(&AccessibilityAction::Default);
+    assert_eq!(activations.get(), 2);
+    assert!(!ui.get_leave_call_dialog());
+    assert!(!ui.get_account_menu_open());
+    #[cfg(feature = "native-calls")]
+    {
+        let request = crate::PendingSwitch {
+            index: 0,
+            target: "presentation-only".into(),
+            call: crate::calls::ObservedCall {
+                account_id: "current".into(),
+                room_id: "!call:example.org".into(),
+                call: 11,
+                presentation: 12,
+            },
+            admit: Arc::new(|| true),
+        };
+        assert!(request.current(ui, 0));
+        assert!(!request.current(ui, 7));
+        ui.set_account_options(ModelRc::new(VecModel::from(vec![crate::AccountOption {
+            index: 0,
+            local_id: "replacement".into(),
+            ..Default::default()
+        }])));
+        assert!(!request.current(ui, 0));
+    }
+    ui.invoke_remove_saved_account("presentation-only".into());
+    settle(ui).await;
+    assert!(!ui.get_access_open());
+    assert!(access.pending.lock().unwrap().is_none());
+    assert_eq!(
+        ui.get_account_access_notice().as_str(),
+        "Leave the call before removing an account."
+    );
+    ui.set_call_connected(false);
+    ui.set_active_account_index(active);
+    ui.set_active_account_local_id(local);
+    ui.set_live_session(was_live);
     ui.set_account_options(options);
     ui.on_switch_account(|_| {});
     ui.set_account_access_notice("".into());

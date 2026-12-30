@@ -1662,11 +1662,42 @@ fn ask_to_leave_call(ui: &slint::Weak<AppWindow>, calls: &CallController, action
     true
 }
 
-fn continue_account_action(ui: &AppWindow, action: i32) {
+/// A live confirmation must never resolve an account by position alone.
+/// A menu refresh can reuse the row, and a different call can occupy the slot.
+#[cfg(feature = "native-calls")]
+struct PendingSwitch {
+    index: i32,
+    target: String,
+    call: calls::ObservedCall,
+    admit: call_bar::Admit,
+}
+
+#[cfg(feature = "native-calls")]
+impl PendingSwitch {
+    fn current(&self, ui: &AppWindow, index: i32) -> bool {
+        (self.admit)()
+            && self.index == index
+            && self.call.account_id == ui.get_active_account_local_id().as_str()
+            && switch_target(ui, index).as_deref() == Some(self.target.as_str())
+    }
+}
+
+fn switch_target(ui: &AppWindow, index: i32) -> Option<String> {
+    ui.get_account_options()
+        .iter()
+        .find(|row| row.index == index && index >= 0 && !row.local_id.is_empty())
+        .map(|row| row.local_id.to_string())
+}
+
+fn dismiss_account_action(ui: &AppWindow) {
     ui.set_leave_call_busy(false);
     ui.set_leave_call_dialog(false);
     ui.set_pending_account_index(-1);
     ui.set_account_menu_open(false);
+}
+
+fn continue_account_action(ui: &AppWindow, action: i32) {
+    dismiss_account_action(ui);
     match action {
         -2 => ui.invoke_add_account(),
         -3 => ui.invoke_continue_log_out(),
@@ -2945,47 +2976,84 @@ fn run_application(
     let switch_access = account_access.clone();
     #[cfg(feature = "native-calls")]
     let switch_calls = calls.clone();
+    #[cfg(feature = "native-calls")]
+    let pending_switch = Rc::new(RefCell::new(None::<PendingSwitch>));
+    #[cfg(feature = "native-calls")]
+    let switch_pending = pending_switch.clone();
     ui.on_switch_account(move |index| {
-        if let Some(ui) = weak.upgrade() {
-            ui.invoke_cancel_room_settings();
-            ui.invoke_close_image_preview();
-            ui.invoke_stop_attachment_audio();
-            space_explorer::clear(&ui);
-            space_management::clear(&ui);
-            room_addresses::clear(&ui);
-            matrix_links::clear(&ui);
-            thread_browser::withdraw(&ui);
-            withdraw_call_bar(&ui);
-        }
-        if switch_live.is_live.load(Ordering::Acquire) {
-            if let Some(window) = weak.upgrade()
-                && security::block_account_change(&window, &switch_live.security_gate)
-            {
-                return;
-            }
-            #[cfg(feature = "native-calls")]
-            if ask_to_leave_call(&weak, &switch_calls, index) {
-                return;
-            }
-            if let Some(window) = weak.upgrade() {
-                if let Some(account) = window
-                    .get_account_options()
-                    .iter()
-                    .find(|a| a.index == index)
-                {
-                    if !account.local_id.is_empty() {
-                        switch_access.request(account.local_id.to_string());
-                    }
-                }
-            }
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        if ui.get_leave_call_dialog() || ui.get_account_switch_pending() {
             return;
         }
-        if let Some(ui) = weak.upgrade() {
-            let mut state = switch_state.borrow_mut();
-            if let Ok(index) = usize::try_from(index) {
-                switch_account(&mut state, index);
-                apply_state(&ui, &state);
+        let target = if switch_live.is_live.load(Ordering::Acquire) {
+            let Some(target) = switch_target(&ui, index) else {
+                return;
+            };
+            #[cfg(feature = "native-calls")]
+            let status = switch_calls.status();
+            #[cfg(feature = "native-calls")]
+            if status.blocks_account_switch() {
+                if target == ui.get_active_account_local_id().as_str() {
+                    return;
+                }
+                if security::block_account_change(&ui, &switch_live.security_gate) {
+                    return;
+                }
+                let Some(call) = switch_calls.try_observe(&status).ok().flatten() else {
+                    let message = if matches!(status, CallStatus::CleanupFailed { .. }) {
+                        "Finish call cleanup before switching."
+                    } else {
+                        "The call is changing. Try again in a moment."
+                    };
+                    ui.set_session_error(message.into());
+                    return;
+                };
+                let admit = call_bar::live_admission(&switch_live, &call.account_id);
+                let Some(admit) = admit else {
+                    return;
+                };
+                let request = PendingSwitch {
+                    index,
+                    target,
+                    call,
+                    admit,
+                };
+                if !request.current(&ui, index) {
+                    return;
+                }
+                *switch_pending.borrow_mut() = Some(request);
+                matrix_links::clear(&ui);
+                thread_browser::withdraw(&ui);
+                withdraw_call_bar(&ui);
+                ui.set_native_leave_unconfirmed(false);
+                ui.set_pending_account_index(index);
+                ui.set_leave_call_dialog(true);
+                return;
             }
+            if security::block_account_change(&ui, &switch_live.security_gate) {
+                return;
+            }
+            Some(target)
+        } else {
+            None
+        };
+        ui.invoke_cancel_room_settings();
+        ui.invoke_close_image_preview();
+        ui.invoke_stop_attachment_audio();
+        space_explorer::clear(&ui);
+        space_management::clear(&ui);
+        room_addresses::clear(&ui);
+        matrix_links::clear(&ui);
+        thread_browser::withdraw(&ui);
+        withdraw_call_bar(&ui);
+        if let Some(target) = target {
+            switch_access.request(target);
+        } else if let Ok(index) = usize::try_from(index) {
+            let mut state = switch_state.borrow_mut();
+            switch_account(&mut state, index);
+            apply_state(&ui, &state);
         }
     });
 
@@ -4702,7 +4770,11 @@ fn run_application(
         };
         perform_logout(selection);
     });
+    #[cfg(feature = "native-calls")]
+    let cancel_switch = pending_switch.clone();
     ui.on_cancel_pending_log_out(move || {
+        #[cfg(feature = "native-calls")]
+        cancel_switch.borrow_mut().take();
         pending_logout.borrow_mut().take();
     });
 
@@ -4721,6 +4793,37 @@ fn run_application(
             || ui.get_pending_account_index() != action
         {
             return;
+        }
+        #[cfg(feature = "native-calls")]
+        if action >= 0 {
+            let request = pending_switch.borrow_mut().take();
+            if request.is_some() || confirm_live.is_live.load(Ordering::Acquire) {
+                let Some(request) = request.filter(|r| r.current(&ui, action)) else {
+                    dismiss_account_action(&ui);
+                    ui.set_session_error("Accounts changed. Choose again.".into());
+                    return;
+                };
+                ui.set_leave_call_busy(true);
+                let calls = confirm_calls.clone();
+                let weak = weak.clone();
+                confirm_handle.spawn(async move {
+                    let result = calls.end_call_for(&request.call, &*request.admit).await;
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        if !ui.get_leave_call_busy() || ui.get_pending_account_index() != action {
+                            return;
+                        }
+                        dismiss_account_action(&ui);
+                        if let Err(error) = result {
+                            ui.set_session_error(error.to_string().into());
+                        } else if request.current(&ui, action) {
+                            ui.invoke_switch_account(action);
+                        } else {
+                            ui.set_session_error("Accounts changed. Choose again.".into());
+                        }
+                    });
+                });
+                return;
+            }
         }
         ui.set_leave_call_busy(true);
         if !confirm_live.is_live.load(Ordering::Acquire) {
