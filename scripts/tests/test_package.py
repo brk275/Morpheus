@@ -2188,6 +2188,15 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
             self.assertTrue(all(directory and private for _,directory,private in validations))
         # Exercise the dedicated no-follow deletion primitive through its real
         # handle/identity logic, without loading Windows APIs on this host.
+        target = Path("t")
+        classify = windows.Security.compiler_link_group
+        for name in ("rust/cxx.h", "webrtc-sys/src/video_track.rs.h", "webrtc-sys/src/peer_connection.rs.cc"):
+            link = target / "cxxbridge" / name
+            self.assertEqual(classify(target, link, 0x420), "cxxbridge")
+            self.assertIsNone(classify(target, link, 0x410))
+        for name in ("release", "debug/file", "cxxbridge/other/src/file.rs.cc", "cxxbridge/rust/cxx.h.exe",
+                     "cxxbridge/webrtc-sys/src/sub/file.rs.h", "cxxbridge/webrtc-sys/src/file.rs"):
+            self.assertIsNone(classify(target, target / name, 0x420))
         for action in ("compiler_file","compiler_dir","compiler_wrong_tag","compiler_wrong_type","valid","outside","expired","wrong_tag","parent_reparse","leaf_replaced",
                        "parent_mutated","acl","sharing","dispose","replacement_after_close","close","device","lexical_escape","late_acl"):
             with self.subTest(profile_unlink=action):
@@ -2201,6 +2210,8 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                     root = workspace / "t"
                     profile = root / "release"
                     leaf = profile / "build/fixture/out/link"
+                    if action == "compiler_file":
+                        leaf = root / "cxxbridge/webrtc-sys/src/video_track.rs.h"
                 chain=list(reversed(leaf.parents)); paths=chain+[leaf]
                 metadata={path:SimpleNamespace(st_dev=7,st_ino=index+100,st_birthtime_ns=10**12,
                     st_mtime_ns=2*10**12,st_file_attributes=0x2416 if path==leaf else 0x10,

@@ -398,7 +398,8 @@ _ACTOR_STEPS = dict(enumerate(("host", "plan_input", "directories", "plan_read",
                                "marker_recheck", "missing_license", "missing_mpl", "missing_symphonia",
                                "missing_exe", "missing_theme", "missing_text", "missing_json",
                                "missing_marker", "missing_uninstaller"), 40))
-_CLEANUP_GUARDS = {"walk", "inventory", "compiler_link", "fixture_link", "compiler_reparse"}
+_CLEANUP_GUARDS = {"walk", "inventory", "compiler_link", "compiler_scope", "compiler_count",
+                   "compiler_identity", "fixture_link", "compiler_reparse"}
 
 
 def _cleanup_refusal_diagnostic(error):
@@ -1005,6 +1006,8 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
 
     count=0
     captured_links=[]
+    # Independent budgets for per-build output and 28 desktop bridge pairs + cxx.h.
+    budgets = {"release": 64, "cxxbridge": 57}
     profile=root/"tools-home/home"
     for directory, dirs, files in inventory():
         for name in dirs+files:
@@ -1015,11 +1018,17 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
             if stat.S_ISLNK(info.st_mode):
                 if not compiler:
                     raise CleanupGuard("fixture_link")
-                if (os.name != "nt" or root.name != "t" or path == root / "release"
-                        or not path.is_relative_to(root / "release") or len(captured_links) >= 64
-                        or getattr(info, "st_reparse_tag", 0) != 0xa000000c
-                        or not info.st_file_attributes & 0x400 or info.st_nlink != 1 or info.st_size != 0):
+                if (os.name != "nt" or root.name != "t" or getattr(info, "st_reparse_tag", 0) != 0xa000000c
+                        or not info.st_file_attributes & 0x400):
                     raise CleanupGuard("compiler_link")
+                if info.st_nlink != 1 or info.st_size != 0:
+                    raise CleanupGuard("compiler_identity")
+                group = notice_source.S.windows_security().compiler_link_group(root, path, info.st_file_attributes)
+                if group not in budgets:
+                    raise CleanupGuard("compiler_scope")
+                if budgets[group] == 0:
+                    raise CleanupGuard("compiler_count")
+                budgets[group] -= 1
                 token = (info.st_dev, info.st_ino, info.st_birthtime_ns, info.st_mtime_ns,
                          info.st_file_attributes, info.st_reparse_tag, info.st_nlink, info.st_size)
                 captured_links.append((path, token))

@@ -211,16 +211,30 @@ class Security:
         self._unlink_owned_reparse(workspace, workspace_identity, root, root_identity,
                                    path, expected_leaf, deadline=deadline, compiler=False)
 
+    @staticmethod
+    def compiler_link_group(root, path, attributes):
+        """Classify leaf names only. Never resolve a compiler link's destination."""
+        if path == root / "release" or not path.is_relative_to(root):
+            return None
+        if path.is_relative_to(root / "release"):
+            return "release"
+        # cxx-build 1.0.203 publishes two shared files per bridge plus rust/cxx.h.
+        relative = path.relative_to(root).as_posix()
+        if not attributes & 0x10 and (relative == "cxxbridge/rust/cxx.h" or re.fullmatch(
+                r"cxxbridge/webrtc-sys/src/[a-z][a-z0-9_]{0,63}\.rs\.(?:h|cc)", relative)):
+            return "cxxbridge"
+        return None
+
     def unlink_compiler_symlink(self, workspace, workspace_identity, root, root_identity,
                                 path, expected_leaf, *, deadline):
-        """Dispose the captured symlink handle beneath the isolated release target."""
+        """Dispose the captured symlink handle beneath the isolated compiler target."""
         self._unlink_owned_reparse(workspace, workspace_identity, root, root_identity,
                                    path, expected_leaf, deadline=deadline, compiler=True)
 
     def _unlink_owned_reparse(self, workspace, workspace_identity, root, root_identity,
                               path, expected_leaf, *, deadline, compiler):
         workspace, root, path = Path(workspace), Path(root), Path(path)
-        profile = root / "release" if compiler else root / "tools-home" / "home"
+        profile = root if compiler else root / "tools-home" / "home"
         require(workspace.is_absolute() and workspace.parent == Path.home()
                 and re.fullmatch(r"morpheus-native-source-[0-9a-f]{32}", workspace.name)
                 and root.parent == workspace
@@ -245,6 +259,8 @@ class Security:
                 and expected_leaf[3] >= 0 and 0 <= expected_leaf[4] <= 0xffffffff
                 and expected_leaf[4] & 0x400 and (compiler or expected_leaf[4] & 0x10)
                 and expected_leaf[5] == (0xa000000c if compiler else 0xa0000003) and expected_leaf[6] == 1 and expected_leaf[7] == 0)
+        if compiler:
+            require(self.compiler_link_group(root, path, expected_leaf[4]) is not None)
         require(self.k.GetDriveTypeW(path.anchor) == 3)
 
         class IdInfo(ctypes.Structure):
