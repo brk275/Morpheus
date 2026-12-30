@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch, MagicMock, call
 
-from scripts import package_smoke
+from scripts import package_smoke, macos_package_tools, prepare_macos_update
 
 
 class PackageSmokeTests(unittest.TestCase):
@@ -264,6 +264,12 @@ class PackageSmokeTests(unittest.TestCase):
                     flattened.rename(required)
 
     def test_macos_install_uses_canonical_temp_root_without_resolving_bundle_resources(self):
+        self.check_mac_copy(matches=True)
+
+    def test_mismatched_installed_mac_tree_never_launches(self):
+        self.check_mac_copy(matches=False)
+
+    def check_mac_copy(self, *, matches):
         alias = Path("/synthetic/alias-temp/owned")
         canonical = Path("/synthetic/canonical-temp/owned")
         mount = canonical / "mounted"
@@ -296,12 +302,25 @@ class PackageSmokeTests(unittest.TestCase):
                 patch.object(package_smoke.shutil, "rmtree") as remove, \
                 patch.object(package_smoke, "run") as run, \
                 patch.object(package_smoke, "record"):
-            package_smoke.macos_smoke(dist, "arm64")
+            trees = [{"tree_sha256": "a" * 64}, {"tree_sha256": ("a" if matches else "b") * 64}]
+            with patch.object(macos_package_tools, "verify_seal") as verify, \
+                    patch.object(prepare_macos_update, "_snapshot", side_effect=trees) as snapshot:
+                if matches:
+                    package_smoke.macos_smoke(dist, "arm64")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "differs from the packaged tree"):
+                        package_smoke.macos_smoke(dist, "arm64")
+                verify.assert_called_once_with(installed)
+                self.assertEqual(snapshot.call_args_list, [call(dist / source.name), call(installed)])
         allocate.assert_called_once_with(prefix="morpheus-package-")
         resolved.assert_called_once_with(alias, strict=True)
         resources.assert_called_once_with(contents / "Resources", dist)
-        launch.assert_called_once_with(executable, canonical)
-        remove.assert_called_once_with(installed)
+        if matches:
+            launch.assert_called_once_with(executable, canonical)
+            remove.assert_called_once_with(installed)
+        else:
+            launch.assert_not_called()
+            remove.assert_not_called()
         self.assertEqual(run.call_args_list, [
             call(["hdiutil", "verify", str(package)], stdout=subprocess.DEVNULL),
             call(["hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", str(mount), str(package)],
