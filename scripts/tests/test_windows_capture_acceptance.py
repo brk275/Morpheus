@@ -985,6 +985,29 @@ class InstalledWindowsUpdateTests(unittest.TestCase):
             self.assertIs(caught.exception,error)
             self.assertTrue(commands.cleanup_failed)
 
+    def test_windows_inventory_observations_are_bounded_and_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            commands = update.Commands(root, {})
+            install = root / "installed"
+            (install / "themes").mkdir(parents=True)
+            self.assertEqual(update.install_layout(install), "missing")
+            (install / "licenses").mkdir()
+            self.assertEqual(update.install_layout(install), "expected")
+            (install / "themes/private-canary").mkdir()
+            self.assertEqual(update.install_layout(install), "nested")
+            (install / "themes/private-canary").rmdir()
+            for index in range(17):
+                (install / str(index)).touch()
+            self.assertEqual(update.install_layout(install), "limit")
+            commands.actor_step = "folder_name"
+            commands.setup_layout, commands.actor_layout = "expected", "private-canary"
+            for scanned in (True, False):
+                facts = update.gate_failure_diagnostic(commands, "invalid-signature", "registry", scanned, False)
+                self.assertEqual(facts["setup_layout"], "expected" if scanned else None)
+                self.assertIsNone(facts["actor_layout"])
+                self.assertNotIn("private-canary", json.dumps(facts))
+
     def test_installed_update_gate_scan_counts_literal_exits_timeout_and_refusal(self):
         with tempfile.TemporaryDirectory() as temporary:
             commands=update.Commands(Path(temporary).resolve(),{})

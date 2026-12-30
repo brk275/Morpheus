@@ -455,7 +455,11 @@ def gate_failure_diagnostic(commands, stage, cleanup_phase, scanned, cleaned, cl
             or sum(counts.values()) > 128 or type(scanned) is not bool or type(cleaned) is not bool
             or type(getattr(commands, "cleanup_failed", None)) is not bool):
         return None
+    def layout(field):
+        value = getattr(commands, field, None)
+        return value if scanned is True and actor == "folder_name" and type(value) is str and value in _LAYOUTS else None
     return {"schema": 1, "check": "windows_update_gate_diagnostic", "stage": stage,
+            "setup_layout": layout("setup_layout"), "actor_layout": layout("actor_layout"),
             "actor_step": actor, "command_phase": command, "job_close": close, "job_close_refusal": None if refusal is None else dict(refusal),
             "scan_phase": scan,
             "scan_counts": dict(counts), "cleanup_phase": cleanup_phase,
@@ -851,8 +855,55 @@ def cleanup_case(commands, case, old, new, uninstaller_hash, environment):
     uninstall(commands,case,uninstaller_hash,{old["identity"]["version"],new["identity"]["version"]},environment)
 
 
+_LAYOUTS = {"expected", "missing", "alias", "nested", "link", "shell", "profile",
+            "state", "resource", "other", "unavailable", "limit"}
+
+
+def install_layout(install):
+    """Observe only the two approved directory levels. Never report entry names."""
+    pending = [install]
+    found = set()
+    remaining = 16
+    try:
+        while pending:
+            folder = pending.pop()
+            with os.scandir(checked(folder, directory=True)) as entries:
+                for entry in entries:
+                    remaining -= 1
+                    if remaining < 0:
+                        return "limit"
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                        return "link"
+                    if not stat.S_ISDIR(info.st_mode):
+                        continue
+                    if folder != install:
+                        return "nested"
+                    name = entry.name
+                    if name in {"licenses", "themes"}:
+                        found.add(name)
+                        pending.append(folder / name)
+                        continue
+                    key = name.casefold()
+                    if key in {"licenses", "themes"}:
+                        return "alias"
+                    if key in {"morpheus", "microsoft", "programs", "start menu", "desktop"}:
+                        return "shell"
+                    if key in {"home", "roaming", "local", "temp", "appdata"}:
+                        return "profile"
+                    if key.endswith(".morpheus-update"):
+                        return "state"
+                    if key in {"license", "resources", "target", "release", "packaging"}:
+                        return "resource"
+                    return "other"
+    except (OSError, ValueError, RuntimeError):
+        return "unavailable"
+    return "expected" if len(found) == 2 else "missing"
+
+
 def run_case(commands, case_name, old, new, nonce, signatures):
     absent_registry()
+    commands.actor_step = commands.setup_layout = commands.actor_layout = None
     case=commands.root/case_name; case.mkdir()
     install=case/"installed"
     base=private_environment(commands.environment,case)
@@ -860,6 +911,7 @@ def run_case(commands, case_name, old, new, nonce, signatures):
     completed = False
     try:
         commands.run([old["setup"],"/S","/NS","/D="+str(install)],environment=base,cwd=case,seconds=90)
+        commands.setup_layout = install_layout(install)
         require(digest(install/"morpheus-app.exe")==old["executable_sha256"])
         registration(install,{old["identity"]["version"]})
         uninstall_hash=digest(install/"uninstall.exe",16*1024*1024)
@@ -875,6 +927,8 @@ def run_case(commands, case_name, old, new, nonce, signatures):
             handle,_=commands.start(job,[install/"morpheus-app.exe","--morpheus-windows-qa-stage"],environment,cwd=case)
             status = commands.wait(job,handle,30)
             commands.actor_step = _ACTOR_STEPS.get(status)
+            if status != 0:
+                commands.actor_layout = install_layout(install)
             require(status == 0)
             handoff = case_name in {"failed-trial","interrupted-marker","upgrade"}
             fact(case,"stage.json","handed-off" if handoff else "unchanged",old["identity"],nonce)
