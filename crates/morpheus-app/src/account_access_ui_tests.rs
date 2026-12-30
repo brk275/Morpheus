@@ -4705,6 +4705,7 @@ async fn assert_switch_readiness(
         Some("false")
     );
     choice.accessible_action(&AccessibilityAction::Default);
+    drop(choice);
     assert_eq!(activations.get(), 0);
     assert!(ui.get_account_menu_open());
     drop(transition);
@@ -4726,9 +4727,11 @@ async fn assert_switch_readiness(
         Some("true")
     );
     choice.accessible_action(&AccessibilityAction::Default);
+    drop(choice);
     assert_eq!(activations.get(), 1);
     ui.set_account_menu_open(false);
     settle(ui).await;
+    assert!(button_bounds(ui, label).is_empty());
 
     // The checked account stays reachable by keyboard. Selecting it must
     // dismiss the menu without asking to leave or retrying a paused queue.
@@ -4755,18 +4758,26 @@ async fn assert_switch_readiness(
         },
     ])));
     ui.set_call_connected(true);
-    ui.set_account_menu_open(true);
+    settle(ui).await;
+    ui.invoke_open_account_menu();
+    settle(ui).await;
+    assert!(ui.get_account_menu_open());
+    // The testing backend doesn't paint. Resolve the repeated row's layout
+    // before advancing its one-shot focus timer, just as opening the menu
+    // in a rendered window does. Only the menu itself may assign focus.
+    let current = "Current account, Casey, @casey:example.org";
+    assert_eq!(button_bounds(ui, current).len(), 1);
     settle(ui).await;
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(2));
-    assert!(focused_control_has_label(
-        ui,
-        "Current account, Casey, @casey:example.org"
-    ));
+    settle(ui).await;
+    assert!(focused_control_has_label(ui, current));
     key(ui, Key::Return);
     assert!(!ui.get_account_menu_open());
     assert!(!ui.get_leave_call_dialog());
     assert!(ui.get_call_connected());
     assert_eq!(activations.get(), 1);
+    settle(ui).await;
+    assert!(button_bounds(ui, current).is_empty());
     key(ui, Key::Return);
     settle(ui).await;
     assert!(ui.get_account_menu_open());
