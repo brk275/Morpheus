@@ -203,3 +203,10 @@ locator selects the existing homeserver token flow even if a service URL
 is also present. The legacy spelling keeps its dual-field behavior.
 A server name requires a locator. This changes neither outgoing event types
 nor the client endpoints used to discover transports or request tokens.
+
+## Interrupted membership writes
+
+The dialect backend records the first immediate membership send before wire
+translation, including the legacy room state route. Delayed safety events,
+notifications and slot writes leave the marker untouched. The marker records
+an attempt without claiming that the server received it.

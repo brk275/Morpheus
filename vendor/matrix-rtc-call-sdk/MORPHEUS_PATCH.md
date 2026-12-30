@@ -227,3 +227,11 @@ required. The Linux capture abort has no established link to this issue.
 Reject malformed publications of either `m.livekit` or `livekit` during
 identity admission, including a malformed entry alongside a valid one.
 The existing terminal refusal and membership lease rules apply to both.
+
+## Interrupted membership writes
+
+Tracked startup uses a fresh backend for each join and retains a membership
+write marker outside the join future. Cancellation during publication or
+cleanup preserves the marker. A successful explicit leave after failed
+attachment clears it. Returning the call handle transfers responsibility
+to the caller.

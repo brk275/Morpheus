@@ -3005,6 +3005,7 @@ impl CallWorker {
         // Keep joining alive after cancellation: a membership can already have
         // been published. The same existing bound applies, then cleanup leaves
         // any returned handle before releasing the call slot/update lease.
+        let mut write = None;
         let joined = {
             let outgoing = self.accepted.is_none();
             let selection_admission = self.selection.clone();
@@ -3022,9 +3023,10 @@ impl CallWorker {
             };
             let join = timeout(JOIN_TIMEOUT, async {
                 if outgoing {
-                    rtc.join_outgoing_room(&room_id, options, &admit).await
+                    rtc.join_outgoing_room_tracked(&room_id, options, &admit, &mut write)
+                        .await
                 } else {
-                    rtc.join(&room_id, options).await
+                    rtc.join_tracked(&room_id, options, &mut write).await
                 }
             });
             let cancel = &mut self.cancel;
@@ -3046,6 +3048,7 @@ impl CallWorker {
             })
             .await
         };
+        let unconfirmed = write.is_some_and(|attempt| attempt.started());
         let (joined, cancelled) = joined;
         let Some(joined) = joined else {
             return Err(CallControllerError::Cancelled);
@@ -3053,11 +3056,16 @@ impl CallWorker {
         let info = match joined {
             Ok(Ok(info)) => info,
             Ok(Err(error)) => {
-                return Err(cleanup_after_failed_join(&mut rtc, &room_id, error.into()).await);
+                let original = error.into();
+                let error =
+                    cleanup_after_failed_join(&mut rtc, &room_id, original, unconfirmed).await;
+                return Err(error);
             }
             Err(_) => {
                 let original = CallControllerError::TimedOut("joining MatrixRTC call");
-                return Err(cleanup_after_failed_join(&mut rtc, &room_id, original).await);
+                let error =
+                    cleanup_after_failed_join(&mut rtc, &room_id, original, unconfirmed).await;
+                return Err(error);
             }
         };
         if cancelled {
@@ -3410,10 +3418,11 @@ impl CallWorker {
             ))));
         }
         let room_id = self.room_id.clone();
+        let mut write = None;
         let (joined, cancelled) = {
             let join = timeout(
                 remaining.min(JOIN_TIMEOUT),
-                rtc.join(&room_id, self.options.clone()),
+                rtc.join_tracked(&room_id, self.options.clone(), &mut write),
             );
             let cancel = &mut self.cancel;
             let selection = &self.selection;
@@ -3441,15 +3450,16 @@ impl CallWorker {
             let stopped = RejoinEnd::Stopped(self.stop_result());
             return Err(JoinAttemptError::Stopped(stopped));
         };
+        let unconfirmed = write.is_some_and(|attempt| attempt.started());
         let result = match joined {
             Ok(Ok(info)) => Ok(info),
             Ok(Err(error)) => {
                 let original = CallControllerError::from(error);
-                Err(cleanup_after_failed_join(rtc, &room_id, original).await)
+                Err(cleanup_after_failed_join(rtc, &room_id, original, unconfirmed).await)
             }
             Err(_) => {
                 let original = CallControllerError::TimedOut("rejoining MatrixRTC call");
-                Err(cleanup_after_failed_join(rtc, &room_id, original).await)
+                Err(cleanup_after_failed_join(rtc, &room_id, original, unconfirmed).await)
             }
         };
         if cancelled {
@@ -3888,13 +3898,27 @@ async fn cleanup_after_failed_join(
     rtc: &mut RtcService,
     room_id: &str,
     original: CallControllerError,
+    unconfirmed: bool,
 ) -> CallControllerError {
-    // The upstream join can publish membership before it yields a call handle.
-    // Try an explicit leave even after an error or timeout. If the handle was
-    // never installed, NotJoined is expected and the server's delayed leave
-    // remains the fallback for a membership published by an interrupted join.
-    match leave_with_timeout(rtc, room_id).await {
-        Ok(()) | Err(CallControllerError::Rtc(RtcError::NotJoined)) => original,
+    let leave = leave_with_timeout(rtc, room_id).await;
+    failed_join_outcome(original, unconfirmed, leave)
+}
+
+fn failed_join_outcome(
+    original: CallControllerError,
+    unconfirmed: bool,
+    leave: Result<(), CallControllerError>,
+) -> CallControllerError {
+    match leave {
+        Ok(()) => original,
+        // NotJoined means the service has no handle. It says nothing about
+        // a membership write interrupted before that handle was installed.
+        Err(CallControllerError::Rtc(RtcError::NotJoined)) if unconfirmed => {
+            CallControllerError::Cleanup(
+                "the interrupted call may still have a membership on the server".into(),
+            )
+        }
+        Err(CallControllerError::Rtc(RtcError::NotJoined)) => original,
         Err(cleanup) => CallControllerError::Cleanup(format!(
             "{original}; cleanup after failed join also failed: {cleanup}"
         )),
@@ -3980,6 +4004,35 @@ mod tests {
         fn require_send<T: Send>(_: T) {}
         // Type-check the real future without creating accounts or a runtime.
         let _check: fn(CallWorker) = |worker| require_send(worker.run());
+    }
+
+    #[test]
+    fn retry_requires_no_membership_write_or_confirmed_departure() {
+        let timed_out = || CallControllerError::TimedOut("rejoining MatrixRTC call");
+        let no_handle = || Err(CallControllerError::Rtc(RtcError::NotJoined));
+        assert!(rejoin_retryable(&failed_join_outcome(
+            timed_out(),
+            false,
+            no_handle(),
+        )));
+        assert!(rejoin_retryable(&failed_join_outcome(
+            timed_out(),
+            true,
+            Ok(()),
+        )));
+        for original in [
+            timed_out(),
+            CallControllerError::Rtc(RtcError::SignedOut),
+            CallControllerError::Cancelled,
+        ] {
+            let result = failed_join_outcome(original, true, no_handle());
+            assert!(matches!(result, CallControllerError::Cleanup(_)));
+            assert!(!rejoin_retryable(&result));
+        }
+        for unconfirmed in [false, true] {
+            let result = failed_join_outcome(timed_out(), unconfirmed, Err(timed_out()));
+            assert!(matches!(result, CallControllerError::Cleanup(_)));
+        }
     }
 
     #[tokio::test]

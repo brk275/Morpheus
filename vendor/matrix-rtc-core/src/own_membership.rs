@@ -2101,6 +2101,7 @@ mod tests {
         fail_sticky: std::sync::atomic::AtomicBool,
         fail_restart: std::sync::atomic::AtomicBool,
         permanently_refuse_arms: std::sync::atomic::AtomicBool,
+        block_arm: std::sync::atomic::AtomicBool,
         block_next: std::sync::atomic::AtomicBool,
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
@@ -2142,6 +2143,10 @@ mod tests {
             content: Value,
             delay: u64,
         ) -> Result<String, CommandError> {
+            if self.block_arm.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
             if self.permanently_refuse_arms.load(Ordering::SeqCst) {
                 return Err(CommandError::DelayedEventsNotSupported(
                     "fixture refusal".into(),
@@ -2212,6 +2217,32 @@ mod tests {
             "own-participation".into(),
             APPLICATION_TYPE,
         ))
+    }
+
+    #[tokio::test]
+    async fn interrupted_join_distinguishes_a_delayed_arm_from_a_live_send() {
+        for during_arm in [true, false] {
+            let backend = Arc::new(PeerRenewalBackend::default());
+            backend.block_arm.store(during_arm, Ordering::SeqCst);
+            backend.block_next.store(!during_arm, Ordering::SeqCst);
+            let dialect = Arc::new(crate::compat::DialectBackend::new(backend.clone()));
+            let write = dialect.membership_write();
+            let machine = OwnMembershipMachine::with_default_timeout(
+                dialect,
+                "!room:example.org".into(),
+                "m.call#room".into(),
+                "own-participation".into(),
+                APPLICATION_TYPE,
+            );
+            let mut join = Box::pin(machine.join(MemberTransports::default()));
+            assert!(futures::poll!(join.as_mut()).is_pending());
+            assert!(!backend.block_arm.load(Ordering::SeqCst));
+            assert!(!backend.block_next.load(Ordering::SeqCst));
+            drop(join);
+            drop(machine);
+            assert_eq!(write.started(), !during_arm);
+            assert!(backend.inner.sticky_events.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

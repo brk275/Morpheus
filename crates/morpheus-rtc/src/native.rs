@@ -11,6 +11,7 @@ pub use matrix_rtc_call_sdk::livekit::MediaFailureSnapshot;
 use matrix_rtc_call_sdk::{
     LiveKitCall, LiveKitCallOptions, Participant, close_slot, open_slot, open_slot_with_admission,
 };
+use matrix_rtc_core::compat::dialect_backend::MembershipWrite;
 use matrix_rtc_core::{
     LiveKitCsApiTransport, LiveKitTransport, RtcTransport, SlotEncryption, compat::MembershipFormat,
 };
@@ -513,7 +514,18 @@ impl RtcService {
         room_id: &str,
         options: CallOptions,
     ) -> Result<CallInfo, RtcError> {
-        self.join_inner(room_id, options, None, None).await
+        self.join_tracked(room_id, options, &mut None).await
+    }
+
+    /// Keep one fresh pending marker per attempt outside the timeout.
+    pub async fn join_tracked(
+        &mut self,
+        room_id: &str,
+        options: CallOptions,
+        pending: &mut Option<MembershipWrite>,
+    ) -> Result<CallInfo, RtcError> {
+        *pending = None;
+        self.join_inner(room_id, options, None, None, pending).await
     }
 
     /// Ordinary outgoing admission only. Incoming Answer and reconnect keep
@@ -524,7 +536,8 @@ impl RtcService {
         options: CallOptions,
         admit: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<CallInfo, RtcError> {
-        self.join_inner(room_id, options, Some(admit), None).await
+        self.join_inner(room_id, options, Some(admit), None, &mut None)
+            .await
     }
 
     /// Join the explicitly chosen stock-compatible room-wide profile. Generic
@@ -536,7 +549,7 @@ impl RtcService {
     ) -> Result<CallInfo, RtcError> {
         let options = options.room_wide()?;
         let transport = self.room_transport().await?;
-        self.join_inner(room_id, options, None, Some(transport))
+        self.join_inner(room_id, options, None, Some(transport), &mut None)
             .await
     }
 
@@ -548,9 +561,22 @@ impl RtcService {
         options: CallOptions,
         admit: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<CallInfo, RtcError> {
+        self.join_outgoing_room_tracked(room_id, options, admit, &mut None)
+            .await
+    }
+
+    /// As for join_tracked, retaining outgoing admission through handover.
+    pub async fn join_outgoing_room_tracked(
+        &mut self,
+        room_id: &str,
+        options: CallOptions,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+        pending: &mut Option<MembershipWrite>,
+    ) -> Result<CallInfo, RtcError> {
+        *pending = None;
         let options = options.room_wide()?;
         let transport = self.room_transport().await?;
-        self.join_inner(room_id, options, Some(admit), Some(transport))
+        self.join_inner(room_id, options, Some(admit), Some(transport), pending)
             .await
     }
 
@@ -560,6 +586,7 @@ impl RtcService {
         options: CallOptions,
         outgoing: Option<&(dyn Fn() -> bool + Send + Sync)>,
         selected: Option<TransportSupport>,
+        pending: &mut Option<MembershipWrite>,
     ) -> Result<CallInfo, RtcError> {
         let room = self.ensure_loaded_room(room_id)?;
         if self.calls.contains_key(room_id) {
@@ -606,6 +633,12 @@ impl RtcService {
             rtc_transport: Some(transport),
             ..LiveKitCallOptions::default()
         };
+        let target = &room;
+        let join = move || async move {
+            LiveKitCall::join_tracked(target, call_options, pending)
+                .await
+                .map_err(RtcError::from)
+        };
         let call = if let Some(admit) = outgoing {
             let handoff_admit = || admit() && room.state() == matrix_sdk::RoomState::Joined;
             crate::outgoing_preflight::handover(
@@ -617,15 +650,11 @@ impl RtcService {
                     &handoff_admit,
                 ),
                 &handoff_admit,
-                || async {
-                    LiveKitCall::join(&room, call_options)
-                        .await
-                        .map_err(RtcError::from)
-                },
+                join,
             )
             .await?
         } else {
-            LiveKitCall::join(&room, call_options).await?
+            join().await?
         };
         // Extension-only memberships bypass the timeline decryption handler.
         // Queue one bounded backup pass after a successful encrypted join.

@@ -9,6 +9,7 @@
 //! sender used to do on its own.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::{
@@ -20,9 +21,23 @@ use serde_json::Value;
 
 use super::{MemberEventRoute, OutboundDialect};
 
+/// Whether a live membership send has been attempted on this backend.
+/// The call facade creates one backend per join. This monotonic observation
+/// survives cancellation without retaining a client, room or event.
+#[derive(Clone, Default)]
+pub struct MembershipWrite(Arc<AtomicBool>);
+
+impl MembershipWrite {
+    /// A send may have reached the server even without a response.
+    pub fn started(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Wraps a host backend with per-room outbound dialects.
 pub struct DialectBackend<B> {
     inner: Arc<B>,
+    membership_write: MembershipWrite,
     /// Keyed by room: a to-device media key names only its room. Never held
     /// across an await.
     dialects: Mutex<HashMap<String, OutboundDialect>>,
@@ -32,8 +47,13 @@ impl<B: MatrixBackend> DialectBackend<B> {
     pub fn new(inner: Arc<B>) -> Self {
         Self {
             inner,
+            membership_write: MembershipWrite::default(),
             dialects: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn membership_write(&self) -> MembershipWrite {
+        self.membership_write.clone()
     }
 
     pub fn inner(&self) -> &Arc<B> {
@@ -104,6 +124,11 @@ impl<B: MatrixBackend + 'static> MatrixBackend for DialectBackend<B> {
         duration_ms: u64,
     ) -> Result<String, CommandError> {
         let dialect = self.dialect(&room_id);
+        // Record before the first await, ahead of both sticky and legacy
+        // state routing. Delayed safety events have a separate entry point.
+        if super::Sticky2025Dialect::is_member_event(&event_type) {
+            self.membership_write.0.store(true, Ordering::Release);
+        }
         let content = dialect.rewrite_notification(&event_type, content);
         match dialect.route_member_event(event_type, content, Some(duration_ms)) {
             MemberEventRoute::Sticky {
@@ -325,6 +350,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn membership_attempt_survives_backend_drop_in_each_dialect() {
+        for format in [
+            MembershipFormat::Current,
+            MembershipFormat::Sticky2025,
+            MembershipFormat::RoomState,
+        ] {
+            let (mock, backend) = backend();
+            let room = "!room:example.org";
+            backend.set_dialect(room, dialect(format, room));
+            let write = backend.membership_write();
+            assert!(!write.started());
+            backend
+                .send_sticky_event(
+                    room.to_owned(),
+                    "m.rtc.member".to_owned(),
+                    json!({ "slot_id": "m.call#room", "member": { "membership": "join" } }),
+                    90_000,
+                )
+                .await
+                .unwrap();
+            drop(backend);
+            assert!(write.started());
+            assert_eq!(Arc::strong_count(&mock), 1);
+            let next = DialectBackend::new(mock);
+            assert!(!next.membership_write().started());
+        }
+    }
+
+    #[tokio::test]
     async fn every_outbound_type_reaches_the_backend_in_its_wire_spelling() {
         let (mock, backend) = backend();
         backend
@@ -354,6 +408,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(backend.membership_write().started());
         let (_, event_type, _, duration) = mock.last_sticky_event().unwrap();
         assert_eq!(event_type, "org.matrix.msc4143.rtc.member");
         assert_eq!(
@@ -396,6 +451,7 @@ mod tests {
                 .unwrap();
         }
 
+        assert!(!backend.membership_write().started());
         let room_events = mock.room_events.lock().unwrap();
         let sticky_events = mock.sticky_events.lock().unwrap();
         assert_eq!(room_events.len(), 1);
@@ -470,6 +526,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(!backend.membership_write().started());
         let (_, event_type, state_key, content, _) = mock.last_delayed_event().unwrap();
         assert_eq!(event_type, "org.matrix.msc3401.call.member");
         assert_eq!(

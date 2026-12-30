@@ -302,6 +302,17 @@ impl LiveKitCall {
         room: &Room,
         options: LiveKitCallOptions,
     ) -> Result<LiveKitCall, LiveKitCallError> {
+        Self::join_tracked(room, options, &mut None).await
+    }
+
+    /// As in [`Self::join`], retaining write evidence outside the future
+    /// so cancellation before handle delivery cannot look like preflight.
+    /// Use a fresh `None` for each attempt.
+    pub async fn join_tracked(
+        room: &Room,
+        options: LiveKitCallOptions,
+        pending: &mut Option<compat::dialect_backend::MembershipWrite>,
+    ) -> Result<LiveKitCall, LiveKitCallError> {
         let client = room.client();
         let user_id = client
             .user_id()
@@ -415,6 +426,7 @@ impl LiveKitCall {
         join.sticky_duration_ms = options.sticky_duration_ms;
         join.degraded_lifetime_ms = options.degraded_lifetime_ms;
         join.keep_alive_interval_ms = options.keep_alive_interval_ms;
+        *pending = Some(room.backend().membership_write());
         let call = Arc::new(
             room.join_call(CallJoinOptions {
                 join,
@@ -473,6 +485,8 @@ impl LiveKitCall {
                 // peers don't wait on the dead man's switch to notice.
                 if let Err(leave_error) = call.leave(Default::default()).await {
                     log::warn!("leave after failed media attach also failed: {leave_error}");
+                } else {
+                    *pending = None;
                 }
                 return Err(error);
             }
@@ -487,6 +501,8 @@ impl LiveKitCall {
         // so only events racing the connect itself can be missed here.
         let raw_events = connection.session().room().subscribe();
 
+        // No suspension between handing off responsibility and returning.
+        *pending = None;
         Ok(LiveKitCall {
             call,
             room,
