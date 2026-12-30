@@ -195,3 +195,11 @@ Redundant member user/device fields cannot contradict authenticated event origin
 Historical Current publication and slot codecs remain unchanged; normal stock
 interop uses the explicitly selected existing Sticky2025 codec in the application.
 No trust, key-origin, encryption, expiry or compatibility fallback is added.
+
+## LiveKit transport names
+
+Accept both `m.livekit` and `livekit` when reading advertisements. A stable
+locator selects the existing homeserver token flow even if a service URL
+is also present. The legacy spelling keeps its dual-field behavior.
+A server name requires a locator. This changes neither outgoing event types
+nor the client endpoints used to discover transports or request tokens.

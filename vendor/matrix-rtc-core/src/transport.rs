@@ -109,14 +109,15 @@ impl RawRtcTransport {
     /// while unknown types become UnsupportedTransport.
     pub fn into_typed(self) -> RtcTransport {
         match self.transport_type.as_str() {
-            "livekit" => {
+            "m.livekit" | "livekit" => {
                 let locator = self.extra_fields.get("url");
                 let service = self.extra_fields.get("livekit_service_url");
                 let server = self.extra_fields.get("server_name");
                 // A present malformed field is not an absent field. In
                 // particular, never reinterpret a malformed CSAPI descriptor
                 // as an OpenID credential destination.
-                if locator.is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+                if (server.is_some() && locator.is_none())
+                    || locator.is_some_and(|v| v.as_str().is_none_or(str::is_empty))
                     || service.is_some_and(|v| v.as_str().is_none_or(str::is_empty))
                     || server.is_some_and(|v| {
                         v.as_str().is_none_or(|s| {
@@ -135,17 +136,21 @@ impl RawRtcTransport {
                         extra_fields: self.extra_fields,
                     });
                 }
-                // Both standard fields select the legacy OpenID publisher
-                // contract, matching current Element Call. A locator-only
-                // descriptor selects homeserver mediation, never direct POST.
-                if let Some(url) = service.and_then(|v| v.as_str()) {
-                    RtcTransport::LiveKit(LiveKitTransport {
-                        livekit_service_url: url.to_owned(),
-                    })
-                } else if let Some(url) = locator.and_then(|v| v.as_str()) {
+                // Only legacy dual-field publishers prefer their service.
+                // For a stable locator, retain the homeserver token contract.
+                // The connection boundary validates its URL before use.
+                let service = service.and_then(|v| v.as_str());
+                let locator = locator.and_then(|v| v.as_str());
+                if let Some(url) = locator
+                    && (self.transport_type == "m.livekit" || service.is_none())
+                {
                     RtcTransport::LiveKitCsApi(LiveKitCsApiTransport {
                         url: url.to_owned(),
                         server_name: server.and_then(|v| v.as_str()).map(str::to_owned),
+                    })
+                } else if let Some(url) = service {
+                    RtcTransport::LiveKit(LiveKitTransport {
+                        livekit_service_url: url.to_owned(),
                     })
                 } else {
                     // LiveKit transport without required field -> unsupported
@@ -167,6 +172,35 @@ impl RawRtcTransport {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stable_locator_never_becomes_an_openid_service() {
+        for url in ["wss://sfu.example.org", "https://wrong-scheme.example.org"] {
+            let raw: RawRtcTransport = serde_json::from_value(json!({
+                "type": "m.livekit",
+                "url": url,
+                "server_name": "operator.example.org",
+                "livekit_service_url": "https://auth.example.org"
+            }))
+            .unwrap();
+            assert_eq!(
+                raw.into_typed(),
+                RtcTransport::LiveKitCsApi(LiveKitCsApiTransport {
+                    url: url.to_owned(),
+                    server_name: Some("operator.example.org".into()),
+                })
+            );
+        }
+        for kind in ["m.livekit", "livekit"] {
+            let raw: RawRtcTransport = serde_json::from_value(json!({
+                "type": kind,
+                "server_name": "operator.example.org",
+                "livekit_service_url": "https://auth.example.org"
+            }))
+            .unwrap();
+            assert!(matches!(raw.into_typed(), RtcTransport::Unsupported(_)));
+        }
+    }
 
     #[test]
     fn malformed_locators_never_become_openid_services() {

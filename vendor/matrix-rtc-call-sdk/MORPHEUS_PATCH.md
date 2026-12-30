@@ -221,3 +221,9 @@ replacement and a slot closing with an unread reply. Retraction still depends
 on the transport completing and the server accepting cleanup. This change
 adds no dependency, public API, retry or new task. Hosted verification remains
 required. The Linux capture abort has no established link to this issue.
+
+## LiveKit transport names
+
+Reject malformed publications of either `m.livekit` or `livekit` during
+identity admission, including a malformed entry alongside a valid one.
+The existing terminal refusal and membership lease rules apply to both.

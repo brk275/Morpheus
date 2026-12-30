@@ -162,52 +162,64 @@ impl TransportSupport {
 /// Inspect the `rtc_transports` array returned by Matrix SDK discovery.
 ///
 /// The SDK tries the MSC4143 endpoint and its `rtc_foci` well-known fallback.
-/// The first valid LiveKit transport wins, preserving server preference order.
+/// Prefer stable LiveKit advertisements, keeping server order within each type.
 /// Unknown transports do not imply that this client can join them.
 pub fn classify_transports(transports: &Value) -> TransportSupport {
     let Some(entries) = transports.as_array() else {
         return TransportSupport::NoLiveKitTransport;
     };
 
-    entries
-        .iter()
-        .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("livekit"))
-        .find_map(|entry| {
-            let service = entry.get("livekit_service_url");
-            let locator = entry.get("url");
-            let server_name = match entry.get("server_name") {
-                None => None,
-                Some(value) => {
-                    let server = value.as_str()?;
-                    if server.is_empty()
-                        || server.len() > 1024
-                        || server.chars().any(|c| {
-                            c.is_control()
-                                || c.is_whitespace()
-                                || matches!(c, '/' | '\\' | '?' | '#' | '@')
-                        })
-                    {
-                        return None;
-                    }
-                    Some(server.to_owned())
-                }
-            };
-            let service = match service {
-                Some(value) => Some(valid_service_url(value.as_str()?)?),
-                None => None,
-            };
-            let locator = match locator {
-                Some(value) => Some(valid_sfu_url(value.as_str()?)?),
-                None => None,
-            };
-            // Both standard fields select the legacy publisher flow, matching
-            // current stock Element Call; no endpoint probing or fallback.
-            service
-                .map(|service_url| LiveKitDescriptor::LegacyService { service_url })
-                .or_else(|| locator.map(|url| LiveKitDescriptor::CsApi { url, server_name }))
+    ["m.livekit", "livekit"]
+        .into_iter()
+        .find_map(|kind| {
+            entries
+                .iter()
+                .filter(|entry| entry.get("type").and_then(Value::as_str) == Some(kind))
+                .find_map(|entry| livekit_descriptor(entry, kind))
         })
         .map(|transport| TransportSupport::LiveKit { transport })
         .unwrap_or(TransportSupport::NoLiveKitTransport)
+}
+
+fn livekit_descriptor(entry: &Value, kind: &str) -> Option<LiveKitDescriptor> {
+    let service = entry.get("livekit_service_url");
+    let locator = entry.get("url");
+    let server_name = match entry.get("server_name") {
+        None => None,
+        Some(value) => {
+            let server = value.as_str()?;
+            if server.is_empty()
+                || server.len() > 1024
+                || server.chars().any(|c| {
+                    c.is_control()
+                        || c.is_whitespace()
+                        || matches!(c, '/' | '\\' | '?' | '#' | '@')
+                })
+            {
+                return None;
+            }
+            Some(server.to_owned())
+        }
+    };
+    let service = match service {
+        Some(value) => Some(valid_service_url(value.as_str()?)?),
+        None => None,
+    };
+    let locator = match locator {
+        Some(value) => Some(valid_sfu_url(value.as_str()?)?),
+        None => None,
+    };
+    if server_name.is_some() && locator.is_none() {
+        return None;
+    }
+    // Stable dual-field advertisements use the account's homeserver. Never
+    // combine fields across entries or fall back after a rejected exchange.
+    if let Some(url) = locator
+        && (kind == "m.livekit" || service.is_none())
+    {
+        return Some(LiveKitDescriptor::CsApi { url, server_name });
+    }
+    service.map(|service_url| LiveKitDescriptor::LegacyService { service_url })
 }
 
 // This early discovery filter matches the vendored transport's policy. The
@@ -340,6 +352,56 @@ mod tests {
             matrix_rtc_call_sdk::AttachError::IdentityRejected,
         );
         assert!(matches!(RtcError::from(error), RtcError::IdentityRejected));
+    }
+
+    #[cfg(feature = "native-rtc")]
+    #[test]
+    fn stable_livekit_survives_sdk_discovery_and_keeps_its_own_authority() {
+        use matrix_sdk::ruma::api::client::rtc::RtcTransport;
+
+        let entries: Vec<RtcTransport> = serde_json::from_value(json!([
+            {"type": "livekit", "livekit_service_url": "https://legacy.example.org"},
+            {"type": "m.livekit", "url": "wss://sfu.example.org",
+             "server_name": "operator.example.org",
+             "livekit_service_url": "https://auth.example.org"},
+            {"type": "m.livekit", "url": "wss://second.example.org"}
+        ]))
+        .unwrap();
+        assert_eq!(
+            classify_transports(&serde_json::to_value(entries).unwrap()),
+            TransportSupport::LiveKit {
+                transport: LiveKitDescriptor::CsApi {
+                    url: "wss://sfu.example.org".into(),
+                    server_name: Some("operator.example.org".into()),
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn stable_livekit_rejects_invalid_fields_without_combining_entries() {
+        let service = "https://auth.example.org";
+        for entry in [
+            json!({"type": "m.livekit", "livekit_service_url": service, "url": null}),
+            json!({"type": "m.livekit", "livekit_service_url": service, "url": service}),
+            json!({"type": "m.livekit", "livekit_service_url": service, "server_name": "other"}),
+            json!({"type": "m.livekit", "url": "ws://remote.example.org"}),
+            json!({"type": "m.livekit", "url": "wss://sfu.example.org", "livekit_service_url": 42}),
+            json!({"type": "M.LiveKit", "livekit_service_url": service}),
+        ] {
+            assert_eq!(
+                classify_transports(&json!([entry, {"type": "livekit"}])),
+                TransportSupport::NoLiveKitTransport
+            );
+        }
+        assert_eq!(
+            classify_transports(&json!([{"type": "m.livekit", "livekit_service_url": service}])),
+            TransportSupport::LiveKit {
+                transport: LiveKitDescriptor::LegacyService {
+                    service_url: service.into()
+                }
+            }
+        );
     }
 
     #[test]

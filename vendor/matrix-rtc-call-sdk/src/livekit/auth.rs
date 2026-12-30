@@ -250,6 +250,14 @@ impl AuthGuard {
         }
     }
 
+    fn malformed_livekit(transport: &RtcTransport) -> bool {
+        matches!(
+            transport,
+            RtcTransport::Unsupported(raw)
+                if matches!(raw.transport_type.as_str(), "livekit" | "m.livekit")
+        )
+    }
+
     pub(super) fn include_member(&self, member: &JoinedMembership) -> bool {
         member.sender != self.own.user
             || member.origin.sender_device_id() != Some(self.own.device.as_str())
@@ -297,10 +305,7 @@ impl AuthGuard {
             .insert(own_identity.clone(), own_publication.clone());
         bindings.identities.insert(own_identity, self.own.clone());
         for member in snapshot {
-            if member.transports.iter().any(|transport| {
-                matches!(transport,
-                RtcTransport::Unsupported(raw) if raw.transport_type == "livekit")
-            }) {
+            if member.transports.iter().any(Self::malformed_livekit) {
                 return None;
             }
             let owner = Owner {
@@ -383,7 +388,7 @@ impl AuthGuard {
                 RtcTransport::LiveKitCsApi(t) => {
                     ("csapi", t.url.as_str(), t.server_name.as_deref())
                 }
-                RtcTransport::Unsupported(t) if t.transport_type == "livekit" => return None,
+                _ if Self::malformed_livekit(transport) => return None,
                 _ => continue,
             };
             if endpoint.is_empty() || endpoint.len() > MAX_IDENTITY_FIELD_BYTES {
@@ -840,6 +845,21 @@ mod tests {
             guard.map("@alice:example.org", "ALICE", "alice-member", Some(&[])),
             None
         );
+    }
+
+    #[test]
+    fn malformed_livekit_publication_cannot_hide_beside_a_valid_one() {
+        for kind in ["m.livekit", "livekit"] {
+            let guard = guard();
+            let mut bob = member("@bob:example.org", Some("BOB"), "bob");
+            let raw = matrix_rtc_core::RawRtcTransport {
+                transport_type: kind.into(),
+                extra_fields: BTreeMap::new(),
+            };
+            bob.transports.push(raw.into_typed());
+            assert!(!guard.on_core_snapshot(&[bob]));
+            assert!(!guard.on_core_snapshot(&[]));
+        }
     }
 
     #[test]
