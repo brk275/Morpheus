@@ -288,43 +288,65 @@ fn all_paths() -> impl Iterator<Item = &'static str> {
     FILES.into_iter().chain([MARKER, UNINSTALLER])
 }
 
+fn inventory_name(folder: Option<&str>, leaf: &str) -> Result<String, UpdateError> {
+    if leaf.is_empty() || leaf.contains(['/', '\\', ':']) || matches!(leaf, "." | "..") {
+        return Err(startup_unsupported(StartupUnsupportedReason::LedgerName));
+    }
+    Ok(match folder {
+        Some(folder) => format!("{folder}/{leaf}"),
+        None => leaf.to_owned(),
+    })
+}
+
 fn enumerate(root: &Path, complete: bool) -> Result<Vec<String>, UpdateError> {
     fn visit(
-        root: &Path,
         current: &Path,
-        depth: usize,
+        folder: Option<&str>,
         result: &mut Vec<String>,
     ) -> Result<(), UpdateError> {
-        if depth > 2 {
-            return Err(startup_unsupported(StartupUnsupportedReason::LedgerDepth));
-        }
-        let _directory = native::Directory::open(current)?;
-        for item in fs::read_dir(current).map_err(|_| UpdateError::RecoveryRequired)? {
+        #[cfg(morpheus_windows_update_acceptance)]
+        acceptance::step(if folder.is_some() { 61 } else { 60 });
+        let directory = native::Directory::open(current)?;
+        #[cfg(morpheus_windows_update_acceptance)]
+        acceptance::step(62);
+        let entries = fs::read_dir(&directory.path).map_err(|_| UpdateError::RecoveryRequired)?;
+        for item in entries {
+            #[cfg(morpheus_windows_update_acceptance)]
+            acceptance::step(63);
             let item = item.map_err(|_| UpdateError::RecoveryRequired)?;
-            let path = item.path();
+            let filename = item.file_name();
+            let leaf = filename
+                .to_str()
+                .ok_or_else(|| startup_unsupported(StartupUnsupportedReason::LedgerName))?;
+            let name = inventory_name(folder, leaf)?;
+            let path = directory.path.join(leaf);
+            #[cfg(morpheus_windows_update_acceptance)]
+            acceptance::step(64);
             let meta = fs::symlink_metadata(&path).map_err(|_| UpdateError::RecoveryRequired)?;
             use std::os::windows::fs::MetadataExt;
             if meta.file_attributes() & 0x400 != 0 {
                 return Err(startup_unsupported(StartupUnsupportedReason::LedgerReparse));
             }
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|_| UpdateError::RecoveryRequired)?;
-            let name = relative
-                .to_str()
-                .ok_or_else(|| startup_unsupported(StartupUnsupportedReason::LedgerName))?
-                .replace('\\', "/");
             if meta.is_dir() {
-                if !["licenses", "themes"].contains(&name.as_str()) {
+                #[cfg(morpheus_windows_update_acceptance)]
+                acceptance::step(65);
+                if folder.is_some() {
+                    return Err(startup_unsupported(StartupUnsupportedReason::LedgerDepth));
+                }
+                if !["licenses", "themes"].contains(&leaf) {
                     return Err(startup_unsupported(
                         StartupUnsupportedReason::LedgerDirectory,
                     ));
                 }
-                visit(root, &path, depth + 1, result)?;
+                visit(&path, Some(leaf), result)?;
             } else if meta.is_file() {
+                #[cfg(morpheus_windows_update_acceptance)]
+                acceptance::step(66);
                 if !all_paths().any(|expected| expected == name) {
                     return Err(startup_unsupported(StartupUnsupportedReason::LedgerFile));
                 }
+                #[cfg(morpheus_windows_update_acceptance)]
+                acceptance::step(if folder.is_some() { 68 } else { 67 });
                 native::open(&path)?;
                 result.push(name);
             } else {
@@ -337,11 +359,20 @@ fn enumerate(root: &Path, complete: bool) -> Result<Vec<String>, UpdateError> {
         Ok(())
     }
     let mut found = Vec::new();
-    visit(root, root, 0, &mut found)?;
+    visit(root, None, &mut found)?;
+    #[cfg(morpheus_windows_update_acceptance)]
+    acceptance::step(69);
     found.sort();
     let mut expected = all_paths().map(str::to_owned).collect::<Vec<_>>();
     expected.sort();
     if complete && found != expected {
+        #[cfg(morpheus_windows_update_acceptance)]
+        for (index, required) in all_paths().enumerate() {
+            if !found.iter().any(|name| name == required) {
+                acceptance::step(71 + index as u8);
+                break;
+            }
+        }
         return Err(startup_unsupported(
             StartupUnsupportedReason::LedgerComplete,
         ));
@@ -373,6 +404,8 @@ fn check_tree(
     uninstaller: &Entry,
 ) -> Result<(), UpdateError> {
     enumerate(root, true)?;
+    #[cfg(morpheus_windows_update_acceptance)]
+    acceptance::step(70);
     let marker = native::read(&root.join(MARKER), MARKER_LIMIT as u64)?;
     if hash(&marker) != marker_hash || Manifest::parse(&marker)? != *manifest {
         return Err(UpdateError::RecoveryRequired);

@@ -2,6 +2,20 @@ use super::*;
 use payload::{MAGIC, UNINSTALL_CONTRACT};
 
 #[test]
+fn windows_inventory_preserves_exact_ledger_names() {
+    for name in all_paths() {
+        let (folder, leaf) = match name.split_once('/') {
+            Some((dir, file)) => (Some(dir), file),
+            None => (None, name),
+        };
+        assert_eq!(inventory_name(folder, leaf).unwrap(), name);
+    }
+    for invalid in ["", ".", "..", "a/b", r"a\b", "a:b"] {
+        assert!(inventory_name(Some("licenses"), invalid).is_err());
+    }
+}
+
+#[test]
 fn windows_ledger_uses_native_components_under_verbatim_roots() {
     let root = Path::new(r"\\?\C:\owned\installed");
     for name in all_paths() {

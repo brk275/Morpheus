@@ -392,7 +392,12 @@ _BUILD_SUBSTAGES = frozenset(("unavailable", "source_export", "notices_prepare",
 _ACTOR_STEPS = dict(enumerate(("host", "plan_input", "directories", "plan_read", "plan_contract",
                                "identity", "dispatch", "session", "payload", "transaction",
                                "state_directory", "state_lock", "registry_open", "marker", "uninstaller",
-                               "inventory", "registration", "entry_hash", "image", "journal"), 40))
+                               "inventory", "registration", "entry_hash", "image", "journal",
+                               "root_open", "folder_open", "list_directory", "entry_name", "metadata",
+                               "folder_name", "file_name", "root_file", "resource_file", "complete_set",
+                               "marker_recheck", "missing_license", "missing_mpl", "missing_symphonia",
+                               "missing_exe", "missing_theme", "missing_text", "missing_json",
+                               "missing_marker", "missing_uninstaller"), 40))
 _CLEANUP_GUARDS = {"walk", "inventory", "compiler_link", "fixture_link", "compiler_reparse"}
 
 
