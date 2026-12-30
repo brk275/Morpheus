@@ -166,11 +166,15 @@ pub enum ConnectionEvent {
     },
     TrackAdded {
         identity: String,
+        /// Opaque transport publication ID, stable across the paired add and remove.
+        publication_id: String,
         kind: MediaStreamKind,
         track: Arc<dyn RemoteTrackHandle>,
     },
     TrackRemoved {
         identity: String,
+        /// Opaque transport publication ID, stable across the paired add and remove.
+        publication_id: String,
         kind: MediaStreamKind,
     },
     TrackMuted {
@@ -216,7 +220,7 @@ impl fmt::Debug for ConnectionEvent {
                 .field("identity", identity)
                 .field("kind", kind)
                 .finish_non_exhaustive(),
-            Self::TrackRemoved { identity, kind } => f
+            Self::TrackRemoved { identity, kind, .. } => f
                 .debug_struct("TrackRemoved")
                 .field("identity", identity)
                 .field("kind", kind)

@@ -105,3 +105,11 @@ pre-track observations, and track/connection retirement. The call SDK's existing
 engine test module also checks that a same-ID restoration can resume an eligible
 hidden key probe without a repeated failure event, preserving explicit release
 and low-bandwidth constraints. These source tests still require hosted execution.
+
+## Remote publication identity
+
+LiveKit supplies the publication SID on subscription and unsubscription.
+The pool matches it alongside the connection generation before retiring
+a receiver, including while a participant is awaiting membership mapping.
+The identifier stays out of event debug output. No new dependencies or
+permissions are required.

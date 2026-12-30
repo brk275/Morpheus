@@ -140,8 +140,8 @@ def download_inputs(runner, root, environment):
     for key, (name, digest, maximum) in client.R.ARCHIVES.items():
         archives[key] = download(runner, url=client.R.BASE_URL + name, maximum=maximum,
                                  expected_sha256=digest, root=root, environment=environment, stage="download-pipewire-" + key)
-    patch = download(runner, url="https://api.github.com/repos/PipeWire/pipewire/commits/" + client.R.COMMIT,
-                     maximum=32768, expected_sha256=client.R.UPSTREAM_PATCH_SHA256,
+    patch = download(runner, url=f"https://github.com/PipeWire/pipewire/commit/{client.R.COMMIT}.patch",
+                     maximum=32768, expected_size=2181, expected_sha256=client.R.UPSTREAM_PATCH_SHA256,
                      root=root, environment=environment, stage="download-pipewire-patch")
     return payloads, archives, patch
 

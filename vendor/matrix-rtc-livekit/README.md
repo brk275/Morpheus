@@ -22,3 +22,11 @@ Local changes (October 10, 2026):
 The companion `livekit-api` patch applies the policy to reconnects, cloud region
 fallbacks and authenticated diagnostic requests. Focused regression tests cover
 invalid endpoints, response redaction and all common HTTP redirect statuses.
+
+## Remote publication identity
+
+LiveKit supplies the publication SID on subscription and unsubscription.
+The pool matches it alongside the connection generation before retiring
+a receiver, including while a participant is awaiting membership mapping.
+The identifier stays out of event debug output. No new dependencies or
+permissions are required.
