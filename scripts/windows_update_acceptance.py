@@ -978,17 +978,52 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
     info=root.lstat(); require((info.st_dev,info.st_ino)==identity)
     def unreadable_subtree(_error):
         raise CleanupGuard("walk") from None
+    def inventory():
+        if not compiler:
+            yield from os.walk(root, followlinks=False, onerror=unreadable_subtree)
+            return
+        # os.walk classifies directory links by looking through them. Inspect
+        # the reparse entry itself before deciding whether to descend.
+        pending = [root]
+        remaining = 300000
+        while pending:
+            directory = pending.pop()
+            if directory != root:
+                meta = directory.lstat()
+                require(stat.S_ISDIR(meta.st_mode) and not getattr(meta, "st_file_attributes", 0) & 0x400)
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    require(time.monotonic() < deadline)
+                    remaining -= 1
+                    if remaining < 0:
+                        raise CleanupGuard("inventory")
+                    path = directory / entry.name
+                    yield directory, [], [entry.name]
+                    meta = path.lstat()
+                    if stat.S_ISDIR(meta.st_mode) and not getattr(meta, "st_file_attributes", 0) & 0x400:
+                        pending.append(path)
+
     count=0
-    junctions=[]
+    captured_links=[]
     profile=root/"tools-home/home"
-    for directory, dirs, files in os.walk(root,followlinks=False,onerror=unreadable_subtree):
+    for directory, dirs, files in inventory():
         for name in dirs+files:
             if deadline is not None: require(time.monotonic()<deadline)
             path=Path(directory)/name; info=path.lstat(); count+=1
             if count > 300000:
                 raise CleanupGuard("inventory")
             if stat.S_ISLNK(info.st_mode):
-                raise CleanupGuard("compiler_link" if compiler else "fixture_link")
+                if not compiler:
+                    raise CleanupGuard("fixture_link")
+                if (os.name != "nt" or root.name != "t" or path == root / "release"
+                        or not path.is_relative_to(root / "release") or len(captured_links) >= 64
+                        or getattr(info, "st_reparse_tag", 0) != 0xa000000c
+                        or not info.st_file_attributes & 0x400 or info.st_nlink != 1 or info.st_size != 0):
+                    raise CleanupGuard("compiler_link")
+                token = (info.st_dev, info.st_ino, info.st_birthtime_ns, info.st_mtime_ns,
+                         info.st_file_attributes, info.st_reparse_tag, info.st_nlink, info.st_size)
+                captured_links.append((path, token))
+                continue
             if getattr(info,"st_file_attributes",0)&0x400:
                 if compiler:
                     raise CleanupGuard("compiler_reparse")
@@ -997,22 +1032,26 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
                 require(os.name=="nt" and name in dirs and stat.S_ISDIR(info.st_mode)
                         and getattr(info,"st_reparse_tag",0)==0xa0000003
                         and path!=profile and path.is_relative_to(profile))
-                require(len(junctions)<64)  # Bound new handle work independently of ordinary files.
+                require(len(captured_links)<64)  # Bound new handle work independently of ordinary files.
                 token=(info.st_dev,info.st_ino,info.st_birthtime_ns,info.st_mtime_ns,
                        info.st_file_attributes,info.st_reparse_tag,info.st_nlink,info.st_size)
                 require(all(type(value) is int for value in token) and token[0]>=0 and token[1]>0
                         and token[2]>0 and token[3]>=0 and 0<=token[4]<=0xffffffff
                         and token[4]&0x410==0x410 and token[6]==1 and token[7]==0)
-                junctions.append((path,token));dirs.remove(name)
-    if junctions:
+                captured_links.append((path,token));dirs.remove(name)
+    if captured_links:
         security=notice_source.S.windows_security()
-        for path,token in junctions:
-            security.unlink_private_profile_junction(workspace,workspace_identity,root,identity,
-                                                     path,token,deadline=deadline)
+        for path,token in captured_links:
+            if compiler:
+                security.unlink_compiler_symlink(workspace, workspace_identity, root, identity,
+                                                 path, token, deadline=deadline)
+            else:
+                security.unlink_private_profile_junction(workspace,workspace_identity,root,identity,
+                                                         path,token,deadline=deadline)
         # A replacement or a newly appearing reparse point still cannot enter
         # generic recursive removal, including Windows directory junctions.
         count=0
-        for directory,dirs,files in os.walk(root,followlinks=False,onerror=unreadable_subtree):
+        for directory,dirs,files in inventory():
             for name in dirs+files:
                 require(time.monotonic()<deadline)
                 info=(Path(directory)/name).lstat();count+=1

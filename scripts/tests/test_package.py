@@ -2188,7 +2188,7 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
             self.assertTrue(all(directory and private for _,directory,private in validations))
         # Exercise the dedicated no-follow deletion primitive through its real
         # handle/identity logic, without loading Windows APIs on this host.
-        for action in ("valid","outside","expired","wrong_tag","parent_reparse","leaf_replaced",
+        for action in ("compiler_file","compiler_dir","compiler_wrong_tag","compiler_wrong_type","valid","outside","expired","wrong_tag","parent_reparse","leaf_replaced",
                        "parent_mutated","acl","sharing","dispose","replacement_after_close","close","device","lexical_escape","late_acl"):
             with self.subTest(profile_unlink=action):
                 home=Path(tempfile.gettempdir()).resolve()/"synthetic-fresh-home"
@@ -2196,11 +2196,19 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                 root=workspace/("morpheus-windows-updateqa-"+"b"*32)
                 profile=root/"tools-home/home"
                 leaf=profile/"AppData/Local/Microsoft/Windows/cache/junction"
+                compiler = action.startswith("compiler_")
+                if compiler:
+                    root = workspace / "t"
+                    profile = root / "release"
+                    leaf = profile / "build/fixture/out/link"
                 chain=list(reversed(leaf.parents)); paths=chain+[leaf]
                 metadata={path:SimpleNamespace(st_dev=7,st_ino=index+100,st_birthtime_ns=10**12,
                     st_mtime_ns=2*10**12,st_file_attributes=0x2416 if path==leaf else 0x10,
                     st_reparse_tag=0xa0000003 if path==leaf else 0,st_nlink=1,st_size=0)
                     for index,path in enumerate(paths)}
+                if compiler:
+                    metadata[leaf].st_reparse_tag = 0xa000000c
+                    metadata[leaf].st_file_attributes = 0x410 if action == "compiler_dir" else 0x420
                 opened,closed,disposals,checks,created_paths=[],[],[],[],[]
                 handles={};state={"pending":False,"deleted":False,"deny":False,"late_acl_reached":False};queries={}
                 deleted_names=set();foreign_canary={"data":b"outside synthetic target remains unchanged"}
@@ -2227,6 +2235,7 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                     if action=="leaf_replaced" and path==leaf:inode+=99
                     if action=="parent_reparse" and path==profile:attrs,tag=0x410,0xa0000003
                     if action=="wrong_tag" and path==leaf:tag=0xa000000c
+                    if action=="compiler_wrong_tag" and path==leaf:tag=0xa0000003
                     if kind==18:
                         self.assertEqual(size,24);pointer.volume=7;pointer.identifier[:]=inode.to_bytes(16,"little")
                     elif kind==0:
@@ -2235,7 +2244,7 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                     elif kind==9:
                         self.assertEqual(size,8);pointer.attributes=attrs;pointer.tag=tag
                     elif kind==1:
-                        self.assertEqual(size,24);pointer.size=0;pointer.links=1;pointer.pending=0;pointer.directory=1
+                        self.assertEqual(size,24);pointer.size=0;pointer.links=1;pointer.pending=0;pointer.directory=int(bool(attrs & 0x10) or action=="compiler_wrong_type")
                     else:raise AssertionError("unexpected metadata query")
                     return True
                 def acl(selected_handle,*,handle=False,private=False,ancestor=False):
@@ -2261,14 +2270,15 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                 security.k=SimpleNamespace(GetDriveTypeW=lambda anchor:3,CreateFileW=create,
                     GetFileInformationByHandleEx=information,SetFileInformationByHandle=dispose,CloseHandle=close)
                 security.acl=acl
+                unlink = security.unlink_compiler_symlink if compiler else security.unlink_private_profile_junction
                 expected=metadata[leaf]
                 token=tuple(getattr(expected,name) for name in ("st_dev","st_ino","st_birthtime_ns","st_mtime_ns","st_file_attributes","st_reparse_tag","st_nlink","st_size"))
                 selected=(root/"outside-profile" if action=="outside" else profile/"NUL.txt" if action=="device"
                           else profile/".."/"escape" if action=="lexical_escape" else leaf)
                 with mock.patch.object(Path,"home",return_value=home),mock.patch.object(Path,"lstat",named), \
                         mock.patch.object(windows.time,"monotonic",return_value=10):
-                    if action in {"valid","late_acl"}:
-                        security.unlink_private_profile_junction(workspace,(7,metadata[workspace].st_ino),root,(7,metadata[root].st_ino),selected,token,deadline=40)
+                    if action in {"compiler_file","compiler_dir","valid","late_acl"}:
+                        unlink(workspace,(7,metadata[workspace].st_ino),root,(7,metadata[root].st_ino),selected,token,deadline=40)
                         if action=="late_acl":
                             first=leaf;self.assertIn(first,deleted_names)
                             leaf=leaf.with_name("later-junction");paths.append(leaf)
@@ -2276,16 +2286,16 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                             token=tuple(getattr(metadata[leaf],name) for name in ("st_dev","st_ino","st_birthtime_ns","st_mtime_ns","st_file_attributes","st_reparse_tag","st_nlink","st_size"))
                             state.update(pending=False,deleted=False,deny=True)
                             with self.assertRaises(ValueError):
-                                security.unlink_private_profile_junction(workspace,(7,metadata[workspace].st_ino),root,(7,metadata[root].st_ino),leaf,token,deadline=40)
+                                unlink(workspace,(7,metadata[workspace].st_ino),root,(7,metadata[root].st_ino),leaf,token,deadline=40)
                             self.assertTrue(state["late_acl_reached"])
                             self.assertEqual(deleted_names,{first})
                             self.assertEqual(named(leaf).st_ino,99990)
                     else:
                         with self.assertRaises(ValueError):
-                            security.unlink_private_profile_junction(workspace,(7,metadata[workspace].st_ino),root,(7,metadata[root].st_ino),selected,token,deadline=9 if action=="expired" else 40)
+                            unlink(workspace,(7,metadata[workspace].st_ino),root,(7,metadata[root].st_ino),selected,token,deadline=9 if action=="expired" else 40)
                 self.assertCountEqual(closed,opened)
-                self.assertEqual(len(disposals),1 if action in {"valid","dispose","replacement_after_close","close","late_acl"} else 0)
-                self.assertEqual(state["deleted"],action in {"valid","replacement_after_close","close"})
+                self.assertEqual(len(disposals),1 if action in {"compiler_file","compiler_dir","valid","dispose","replacement_after_close","close","late_acl"} else 0)
+                self.assertEqual(state["deleted"],action in {"compiler_file","compiler_dir","valid","replacement_after_close","close"})
                 if action in {"outside","expired","device","lexical_escape"}:self.assertEqual(created_paths,[])
                 self.assertTrue(set(created_paths)<=set(paths))
                 self.assertFalse(state["target_traversed"])
