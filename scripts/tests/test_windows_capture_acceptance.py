@@ -955,8 +955,22 @@ class InstalledWindowsUpdateTests(unittest.TestCase):
         observed=junction.lstat()
         self.assertEqual(observed.st_reparse_tag,0xa0000003)
         self.assertTrue(observed.st_file_attributes&0x400)
-        with patch.object(update.notice_source,"_remove_readonly_owned_leaf",
-                          wraps=update.notice_source._remove_readonly_owned_leaf) as retried:
+        # Exercise the denied-directory callback against the actual filesystem,
+        # even on runners where RemoveDirectory accepts a readonly directory.
+        empty = security.private_directory(root / "readonly-directory")
+        update.os.chmod(empty, update.stat.S_IREAD)
+        self.assertTrue(empty.lstat().st_file_attributes & 1)
+        real_rmtree = update.shutil.rmtree
+        def denied_once(selected, *, onexc):
+            self.assertEqual(selected, root)
+            error = PermissionError(13, "synthetic access denial")
+            error.winerror = 5
+            onexc(update.os.rmdir, str(empty), error)
+            self.assertFalse(empty.exists())
+            real_rmtree(selected, onexc=onexc)
+        with patch.object(update.shutil, "rmtree", side_effect=denied_once), patch.object(
+                update.notice_source, "_remove_readonly_owned_leaf",
+                wraps=update.notice_source._remove_readonly_owned_leaf) as retried:
             update.remove_owned_workspace(workspace,workspace_identity,root,identity,deadline=update.time.monotonic()+30)
         self.assertEqual(canary.read_bytes(),b"external synthetic target must survive")
         security.path(external,directory=True,private=True)

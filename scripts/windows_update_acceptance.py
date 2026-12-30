@@ -403,7 +403,9 @@ _ACTOR_STEPS = dict(enumerate(("host", "plan_input", "directories", "plan_read",
                                "missing_exe", "missing_theme", "missing_text", "missing_json",
                                "missing_marker", "missing_uninstaller"), 40)) | _HOST_STEPS
 _CLEANUP_GUARDS = {"walk", "inventory", "compiler_link", "compiler_scope", "release_count", "bridge_count",
-                   "compiler_identity", "compiler_handle", "directory_denied", "listing_denied", "writable_denied", "fixture_link", "compiler_reparse"}
+                   "compiler_identity", "compiler_handle", "directory_denied",
+                   "directory_identity", "directory_handle", "directory_readonly", "directory_disposition",
+                   "listing_denied", "writable_denied", "fixture_link", "compiler_reparse"}
 
 
 def cleanup_site(error):
@@ -1059,6 +1061,9 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
 
     count=0
     captured_links=[]
+    # A child deletion changes the parent write time. Retain the stable
+    # identity and attributes of ordinary fixture directories before rmtree.
+    directories = {}
     # Both the old and new release builds share this target. Keep a separate
     # bound for shared bridge outputs and for each build's generated links.
     budgets = {"release": 2 * 64, "cxxbridge": 57}
@@ -1102,6 +1107,9 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
                         and token[2]>0 and token[3]>=0 and 0<=token[4]<=0xffffffff
                         and token[4]&0x410==0x410 and token[6]==1 and token[7]==0)
                 captured_links.append((path,token));dirs.remove(name)
+            elif not compiler and os.name == "nt" and stat.S_ISDIR(info.st_mode):
+                directories[path] = (info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", None),
+                                     getattr(info, "st_file_attributes", None))
     if captured_links:
         security=notice_source.S.windows_security()
         for path,token in captured_links:
@@ -1144,10 +1152,34 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
             # even after rmtree has consumed files in the inner nonce tree.
             notice_source._remove_readonly_owned_leaf(
                 workspace, workspace_identity, function, path, error)
+        directory_budget = 64
+
+        def remove_directory(path):
+            nonlocal directory_budget
+            candidate = Path(path)
+            if (compiler or deadline is None or time.monotonic() >= deadline
+                    or directory_budget == 0 or candidate not in directories):
+                raise CleanupGuard("directory_denied") from None
+            directory_budget -= 1
+            current = candidate.lstat()
+            token = (current.st_dev, current.st_ino, current.st_birthtime_ns, current.st_mtime_ns,
+                     current.st_file_attributes, current.st_reparse_tag, current.st_nlink, current.st_size)
+            if (not stat.S_ISDIR(current.st_mode) or token[4] & 0x400
+                    or directories.pop(candidate) != token[:3] + (token[4],)):
+                raise CleanupGuard("directory_identity") from None
+            security = notice_source.S.windows_security()
+            try:
+                security.remove_empty_fixture_directory(
+                    workspace, workspace_identity, root, identity, candidate, token, deadline=deadline)
+            except ValueError as refusal:
+                if type(refusal) is security.DirectoryDispositionError:
+                    raise CleanupGuard("directory_readonly" if token[4] & 1 else "directory_disposition") from None
+                raise CleanupGuard("directory_handle") from None
+
         def remove_entry(function, path, error):
             if type(error) is PermissionError and error.errno == 13 and getattr(error, "winerror", None) == 5:
                 if function is os.rmdir:
-                    raise CleanupGuard("directory_denied") from None
+                    return remove_directory(path)
                 if function is os.scandir:
                     raise CleanupGuard("listing_denied") from None
                 if function is os.unlink or function is os.remove:

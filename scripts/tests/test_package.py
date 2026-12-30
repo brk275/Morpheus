@@ -2200,7 +2200,10 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
         for name in ("release", "debug/file", "cxxbridge/other/src/file.rs.cc", "cxxbridge/rust/cxx.h.exe",
                      "cxxbridge/webrtc-sys/src/sub/file.rs.h", "cxxbridge/webrtc-sys/src/file.rs"):
             self.assertIsNone(classify(target, target / name, 0x420))
-        for action in ("compiler_file","compiler_dir","compiler_wrong_tag","compiler_wrong_type","valid","outside","expired","wrong_tag","parent_reparse","leaf_replaced",
+        directory_success = {"directory_plain", "directory_readonly"}
+        for action in ("directory_plain", "directory_readonly", "directory_nonempty", "directory_replaced",
+                       "directory_reparse", "directory_reparse_token", "directory_root", "directory_outside",
+                       "compiler_file","compiler_dir","compiler_wrong_tag","compiler_wrong_type","valid","outside","expired","wrong_tag","parent_reparse","leaf_replaced",
                        "parent_mutated","acl","sharing","dispose","replacement_after_close","close","device","lexical_escape","late_acl"):
             with self.subTest(profile_unlink=action):
                 home=Path(tempfile.gettempdir()).resolve()/"synthetic-fresh-home"
@@ -2209,6 +2212,9 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                 profile=root/"tools-home/home"
                 leaf=profile/"AppData/Local/Microsoft/Windows/cache/junction"
                 compiler = action.startswith("compiler_")
+                directory = action.startswith("directory_")
+                if directory:
+                    leaf = root / "old-source" / "empty"
                 if compiler:
                     root = workspace / "t"
                     profile = root / "release"
@@ -2220,6 +2226,9 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                     st_mtime_ns=2*10**12,st_file_attributes=0x2416 if path==leaf else 0x10,
                     st_reparse_tag=0xa0000003 if path==leaf else 0,st_nlink=1,st_size=0)
                     for index,path in enumerate(paths)}
+                if directory and action != "directory_reparse_token":
+                    metadata[leaf].st_reparse_tag = 0
+                    metadata[leaf].st_file_attributes = 0x11 if action == "directory_readonly" else 0x10
                 if compiler:
                     metadata[leaf].st_reparse_tag = 0xa000000c
                     metadata[leaf].st_file_attributes = 0x410 if action == "compiler_dir" else 0x420
@@ -2238,7 +2247,8 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                     path=Path(path);created_paths.append(path)
                     if path==leaf and not flags&0x00200000:state["target_traversed"]=True
                     self.assertIn(path,paths);self.assertEqual((security,creation,flags,template),(None,3,0x02200000,None))
-                    self.assertEqual((access,share),(0x30080,1) if path==leaf else (0x20080,3))
+                    expected_access = 0x30180 if action == "directory_readonly" else 0x30080
+                    self.assertEqual((access,share),(expected_access,1) if path==leaf else (0x20080,3))
                     if action=="sharing" and path==leaf:return None
                     handle=len(opened)+10;opened.append(handle);handles[handle]=path;return handle
                 def information(handle,kind,output,size):
@@ -2246,7 +2256,8 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                     inode,attrs,tag=value.st_ino,value.st_file_attributes,value.st_reparse_tag
                     if kind==18:queries[handle]=queries.get(handle,0)+1
                     if action=="parent_mutated" and path==root and queries.get(handle,0)>1:inode+=99
-                    if action=="leaf_replaced" and path==leaf:inode+=99
+                    if action in {"leaf_replaced", "directory_replaced"} and path==leaf:inode+=99
+                    if action=="directory_reparse" and path==leaf:attrs,tag=0x410,0xa0000003
                     if action=="parent_reparse" and path==profile:attrs,tag=0x410,0xa0000003
                     if action=="wrong_tag" and path==leaf:tag=0xa000000c
                     if action=="compiler_wrong_tag" and path==leaf:tag=0xa0000003
@@ -2270,10 +2281,16 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                         raise ValueError("synthetic later private ACL refusal")
                     if action=="acl" and path==leaf:raise ValueError("synthetic private ACL refusal")
                 def dispose(handle,kind,output,size):
-                    self.assertEqual((handles[handle],kind,size,output._obj.delete),(leaf,4,1,1))
+                    if action == "directory_readonly":
+                        self.assertEqual((handles[handle],kind,size),(leaf,21,4))
+                        self.assertEqual(ctypes.string_at(output, size), b"\x11\x00\x00\x00")
+                    else:
+                        self.assertEqual((handles[handle],kind,size,output._obj.delete),(leaf,4,1,1))
                     disposals.append(handle)
                     if state["target_traversed"]:foreign_canary["data"]=b"deleted through wrong handle"
-                    if action=="dispose":return False
+                    # The filesystem checks emptiness at disposition, even if a
+                    # child arrived after the final handle identity check.
+                    if action in {"dispose", "directory_nonempty"}:return False
                     state["pending"]=True;return True
                 def close(handle):
                     self.assertNotIn(handle,closed);closed.append(handle)
@@ -2285,13 +2302,21 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                     GetFileInformationByHandleEx=information,SetFileInformationByHandle=dispose,CloseHandle=close)
                 security.acl=acl
                 unlink = security.unlink_compiler_symlink if compiler else security.unlink_private_profile_junction
+                if directory:
+                    unlink = security.remove_empty_fixture_directory
                 expected=metadata[leaf]
                 token=tuple(getattr(expected,name) for name in ("st_dev","st_ino","st_birthtime_ns","st_mtime_ns","st_file_attributes","st_reparse_tag","st_nlink","st_size"))
                 selected=(root/"outside-profile" if action=="outside" else profile/"NUL.txt" if action=="device"
                           else profile/".."/"escape" if action=="lexical_escape" else leaf)
+                if action == "directory_root":
+                    selected = root
+                elif action == "directory_outside":
+                    selected = workspace / "other"
                 with mock.patch.object(Path,"home",return_value=home),mock.patch.object(Path,"lstat",named), \
-                        mock.patch.object(windows.time,"monotonic",return_value=10):
-                    if action in {"compiler_file","compiler_dir","valid","late_acl"}:
+                        mock.patch.object(windows.time,"monotonic",return_value=10), \
+                        mock.patch.object(os, "chmod", side_effect=AssertionError("unexpected path chmod")), \
+                        mock.patch.object(os, "scandir", side_effect=AssertionError("unexpected path enumeration")):
+                    if action in directory_success or action in {"compiler_file","compiler_dir","valid","late_acl"}:
                         unlink(workspace,(7,metadata[workspace].st_ino),root,(7,metadata[root].st_ino),selected,token,deadline=40)
                         if action=="late_acl":
                             first=leaf;self.assertIn(first,deleted_names)
@@ -2308,9 +2333,15 @@ class NativeNoticeWindowsOwnershipTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             unlink(workspace,(7,metadata[workspace].st_ino),root,(7,metadata[root].st_ino),selected,token,deadline=9 if action=="expired" else 40)
                 self.assertCountEqual(closed,opened)
-                self.assertEqual(len(disposals),1 if action in {"compiler_file","compiler_dir","valid","dispose","replacement_after_close","close","late_acl"} else 0)
-                self.assertEqual(state["deleted"],action in {"compiler_file","compiler_dir","valid","replacement_after_close","close"})
-                if action in {"outside","expired","device","lexical_escape"}:self.assertEqual(created_paths,[])
+                self.assertEqual(len(disposals),1 if action in directory_success or action in {
+                    "directory_nonempty","compiler_file","compiler_dir","valid","dispose","replacement_after_close","close","late_acl"} else 0)
+                self.assertEqual(state["deleted"],action in directory_success or action in {
+                    "compiler_file","compiler_dir","valid","replacement_after_close","close"})
+                if action in {"outside","expired","device","lexical_escape","directory_root","directory_outside","directory_reparse_token"}:
+                    self.assertEqual(created_paths,[])
+                if action in directory_success:
+                    self.assertEqual(set(checks), set(paths))
+                    self.assertEqual(deleted_names, {leaf})
                 self.assertTrue(set(created_paths)<=set(paths))
                 self.assertFalse(state["target_traversed"])
                 self.assertEqual(foreign_canary["data"],b"outside synthetic target remains unchanged")

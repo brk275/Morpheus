@@ -21,7 +21,13 @@ def require(value):
         raise ValueError("Native notice Windows ownership rejected")
 
 
+class DirectoryDispositionError(ValueError):
+    """The OS refused deletion of an authenticated fixture directory."""
+
+
 class Security:
+    DirectoryDispositionError = DirectoryDispositionError
+
     def __init__(self):
         require(os.name == "nt")
         self.a = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -208,8 +214,8 @@ class Security:
         Callers have stopped every owned Job and completely scanned its logs.
         The generic path/read policy remains unchanged and rejects all reparse points.
         """
-        self._unlink_owned_reparse(workspace, workspace_identity, root, root_identity,
-                                   path, expected_leaf, deadline=deadline, compiler=False)
+        self._dispose_owned_entry(workspace, workspace_identity, root, root_identity,
+                                  path, expected_leaf, deadline=deadline, kind="junction")
 
     @staticmethod
     def compiler_link_group(root, path, attributes):
@@ -228,13 +234,21 @@ class Security:
     def unlink_compiler_symlink(self, workspace, workspace_identity, root, root_identity,
                                 path, expected_leaf, *, deadline):
         """Dispose the captured symlink handle beneath the isolated compiler target."""
-        self._unlink_owned_reparse(workspace, workspace_identity, root, root_identity,
-                                   path, expected_leaf, deadline=deadline, compiler=True)
+        self._dispose_owned_entry(workspace, workspace_identity, root, root_identity,
+                                  path, expected_leaf, deadline=deadline, kind="compiler")
 
-    def _unlink_owned_reparse(self, workspace, workspace_identity, root, root_identity,
-                              path, expected_leaf, *, deadline, compiler):
+    def remove_empty_fixture_directory(self, workspace, workspace_identity, root, root_identity,
+                                       path, expected_leaf, *, deadline):
+        """Use a single, nonrecursive disposition on a captured QA directory."""
+        self._dispose_owned_entry(workspace, workspace_identity, root, root_identity,
+                                  path, expected_leaf, deadline=deadline, kind="directory")
+
+    def _dispose_owned_entry(self, workspace, workspace_identity, root, root_identity,
+                             path, expected_leaf, *, deadline, kind):
+        require(kind in ("compiler", "junction", "directory"))
+        compiler = kind == "compiler"
         workspace, root, path = Path(workspace), Path(root), Path(path)
-        profile = root if compiler else root / "tools-home" / "home"
+        profile = root if kind != "junction" else root / "tools-home" / "home"
         require(workspace.is_absolute() and workspace.parent == Path.home()
                 and re.fullmatch(r"morpheus-native-source-[0-9a-f]{32}", workspace.name)
                 and root.parent == workspace
@@ -257,8 +271,12 @@ class Security:
                 and all(type(number) is int for number in expected_leaf)
                 and expected_leaf[0] >= 0 and expected_leaf[1] > 0 and expected_leaf[2] > 0
                 and expected_leaf[3] >= 0 and 0 <= expected_leaf[4] <= 0xffffffff
-                and expected_leaf[4] & 0x400 and (compiler or expected_leaf[4] & 0x10)
-                and expected_leaf[5] == (0xa000000c if compiler else 0xa0000003) and expected_leaf[6] == 1 and expected_leaf[7] == 0)
+                and expected_leaf[6] == 1 and expected_leaf[7] == 0)
+        if kind == "directory":
+            require(expected_leaf[4] & 0x410 == 0x10 and expected_leaf[5] == 0)
+        else:
+            require(expected_leaf[4] & 0x400 and (compiler or expected_leaf[4] & 0x10)
+                    and expected_leaf[5] == (0xa000000c if compiler else 0xa0000003))
         if compiler:
             require(self.compiler_link_group(root, path, expected_leaf[4]) is not None)
         require(self.k.GetDriveTypeW(path.anchor) == 3)
@@ -334,7 +352,12 @@ class Security:
                     and parents[-1][0] == path.parent)
             check_time()
             require(named_identity(path) == expected_leaf)
-            leaf = self.k.CreateFileW(str(path), 0x10000 | 0x20000 | 0x80, 1, None, 3, 0x02200000, None)
+            access = 0x10000 | 0x20000 | 0x80
+            if kind == "directory" and expected_leaf[4] & 1:
+                # MS-FSA 2.1.5.15.4 also requires FILE_WRITE_ATTRIBUTES for
+                # IGNORE_READONLY_ATTRIBUTE. No attribute write is issued.
+                access |= 0x100
+            leaf = self.k.CreateFileW(str(path), access, 1, None, 3, 0x02200000, None)
             require(leaf not in (None, ctypes.c_void_p(-1).value))
             handles.append(leaf)
             leaf_directory = bool(expected_leaf[4] & 0x10)
@@ -351,8 +374,17 @@ class Security:
             check_time()
             self.acl(leaf, handle=True, private=True)
             check_time()
-            disposition = Disposition(1)
-            require(self.k.SetFileInformationByHandle(leaf, 4, ctypes.byref(disposition), ctypes.sizeof(disposition)))
+            # The kernel enforces emptiness at disposition. Never recursively
+            # retry, change permissions or clear attributes on a path.
+            info_class, disposition = 4, Disposition(1)
+            if kind == "directory" and expected_leaf[4] & 1:
+                # FileDispositionInfoEx: DELETE | IGNORE_READONLY_ATTRIBUTE.
+                info_class, disposition = 21, ctypes.c_uint32(0x11)
+            if not self.k.SetFileInformationByHandle(
+                    leaf, info_class, ctypes.byref(disposition), ctypes.sizeof(disposition)):
+                if kind == "directory":
+                    raise DirectoryDispositionError()
+                raise ValueError("Private link disposition rejected")
             handles.pop()
             require(self.k.CloseHandle(leaf))
             leaf = None
@@ -362,7 +394,7 @@ class Security:
             except FileNotFoundError:
                 pass
             else:
-                raise ValueError("Private reparse name was replaced")
+                raise ValueError("Private entry name was replaced")
             for current, handle, previous, private in parents:
                 checked_now = inspect(handle)
                 now = checked_now[0]
@@ -384,7 +416,7 @@ class Security:
                 except BaseException as error:
                     if failure is None: failure = error
         if failure is not None:
-            if isinstance(failure, (KeyboardInterrupt, SystemExit)) or type(failure) is ValueError:
+            if isinstance(failure, (KeyboardInterrupt, SystemExit)) or type(failure) in (ValueError, DirectoryDispositionError):
                 raise failure
             raise ValueError("Native notice Windows ownership rejected") from None
 

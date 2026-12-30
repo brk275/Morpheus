@@ -574,7 +574,7 @@ jobs:
                   with helper_opener.open(helper_url, timeout=30) as response:
                       assert response.status == 200
                       helper = response.read(65537)
-                  assert len(helper) <= 65536 and hashlib.sha256(helper).hexdigest() == "3e18f619fe9c77c037c3c209c24f9064017cb39682dca142288123502558494d"
+                  assert len(helper) <= 65536 and hashlib.sha256(helper).hexdigest() == "9d4253b4d4f37d33868651f1ce7b0a0ba261bc743b8926738c0e561448449b69"
                   namespace = {"__name__":"morpheus_trusted_native_notice_windows"}
                   exec(compile(helper, "<pinned workflow ownership helper>", "exec"), namespace)
                   security = namespace["security"]()

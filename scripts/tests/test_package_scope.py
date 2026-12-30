@@ -309,7 +309,7 @@ class NativeUpdateWorkflowTests(unittest.TestCase):
                 and isinstance(node.comparators[0].value, str)
                 and isinstance(node.left, ast.Call)
                 and ast.unparse(node.left) == "hashlib.sha256(helper).hexdigest()"]
-        self.assertEqual(pins, ["3e18f619fe9c77c037c3c209c24f9064017cb39682dca142288123502558494d"])
+        self.assertEqual(pins, ["9d4253b4d4f37d33868651f1ce7b0a0ba261bc743b8926738c0e561448449b69"])
         helper = Path(__file__).resolve().parents[1] / "native_notice_windows.py"
         self.assertEqual(hashlib.sha256(helper.read_bytes()).hexdigest(), pins[0])
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/package-qa.yml").read_text()
