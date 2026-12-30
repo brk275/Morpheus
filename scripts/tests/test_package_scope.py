@@ -317,6 +317,25 @@ class NativeUpdateWorkflowTests(unittest.TestCase):
         self.assertIn('"https://raw.githubusercontent.com/brk275/Morpheus/" + workflow_revision', workflow)
         self.assertIn('+ "/scripts/native_notice_windows.py"', workflow)
 
+    def test_mac_update_clock_precedes_provisioning_and_only_reaches_update_driver(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/package-qa.yml").read_text()
+        worker = workflow.split("\n  package:\n", 1)[1]
+        guard = "        if: needs.scope.outputs.native_updates == 'true' && runner.os == 'macOS'\n"
+        clock = ("      - name: Record Mac update start before provisioning\n" + guard +
+                 "        id: mac_update_clock\n"
+                 "        shell: bash\n"
+                 "        run: |\n"
+                 """          python3 -I -B -c 'import time; print("start_ns=" + str(time.monotonic_ns()))' >> "$GITHUB_OUTPUT"\n""")
+        self.assertLess(worker.index("actions/checkout@"), worker.index(clock))
+        self.assertLess(worker.index(clock), worker.index("Verify exact reviewed source checkout"))
+        self.assertLess(worker.index(clock), worker.index("Prepare candidate-bound portable source notice inputs"))
+        self.assertEqual(workflow.count("mac_update_clock"), 2)
+        self.assertEqual(workflow.count("MORPHEUS_MAC_JOB_START_NS"), 1)
+        self.assertIn("      - name: Verify synthetic installed Mac update transactions\n" + guard +
+                      "        env:\n"
+                      "          MORPHEUS_MAC_JOB_START_NS: ${{ steps.mac_update_clock.outputs.start_ns }}\n"
+                      "        shell: bash\n", worker)
+
     def test_permanent_route_has_exact_host_pins_and_no_extra_ordinary_build_or_smoke(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/package-qa.yml").read_text()
         for text in ("NATIVE_UPDATES: ${{ inputs.native_updates }}", "native_updates: ${{ steps.scope.outputs.native_updates }}",
