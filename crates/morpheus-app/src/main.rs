@@ -3063,7 +3063,9 @@ fn run_application(
                     admit,
                 };
                 if !request.current(&ui, index) || shown_call_status(&switch_shown).is_none() {
-                    ui.set_session_error("Call status changed. Review the call and try again.".into());
+                    ui.set_session_error(
+                        "Call status changed. Review the call and try again.".into(),
+                    );
                     return;
                 }
                 *switch_pending.borrow_mut() = Some(request);

@@ -7621,7 +7621,11 @@ async fn exercise_account_ui(
         assert!(!ui.get_leave_call_dialog());
         assert_eq!(ui.get_pending_account_index(), -1);
         assert_eq!(dismissed.get(), before + 1);
-        assert!(ui.get_session_error().as_str().contains("Call status changed"));
+        assert!(
+            ui.get_session_error()
+                .as_str()
+                .contains("Call status changed")
+        );
         ui.invoke_invalidate_leave_dialog();
         assert_eq!(dismissed.get(), before + 1);
         key(&ui, Key::Return);
