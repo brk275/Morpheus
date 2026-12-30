@@ -191,9 +191,7 @@ fn livekit_descriptor(entry: &Value, kind: &str) -> Option<LiveKitDescriptor> {
             if server.is_empty()
                 || server.len() > 1024
                 || server.chars().any(|c| {
-                    c.is_control()
-                        || c.is_whitespace()
-                        || matches!(c, '/' | '\\' | '?' | '#' | '@')
+                    c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '@')
                 })
             {
                 return None;
