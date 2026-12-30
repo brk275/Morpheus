@@ -546,6 +546,17 @@ def macos_smoke(dist, expected_arch):
             executable = contents / "MacOS" / BINARY
             require(output(["lipo", "-archs", str(executable)]).split() == [expected_arch], "Wrong installed Mach-O architecture")
             check_resources(contents / "Resources", dist)
+            if __package__:
+                from . import macos_package_tools, prepare_macos_update
+            else:
+                import macos_package_tools
+                import prepare_macos_update
+            macos_package_tools.verify_seal(installed)
+            original = prepare_macos_update._snapshot(dist / source.name)
+            require(prepare_macos_update._snapshot(installed)["tree_sha256"] == original["tree_sha256"],
+                    "Installed Mac app differs from the packaged tree")
+            record("installed_macos_resource_seal", bundle_sha256=original["tree_sha256"],
+                   distribution_signed=False)
             record("dmg_installed_bundle_metadata", architecture=expected_arch, identifier=IDENTIFIER)
             macos_installed_launches(executable, work)
             shutil.rmtree(installed)

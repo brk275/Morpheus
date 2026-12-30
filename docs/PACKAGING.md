@@ -670,6 +670,12 @@ Earlier private QA generated a DEB without a `Maintainer` control field. Actual 
 
 [`packaging/macos/Info.plist`](../packaging/macos/Info.plist) supplies purpose strings for microphone, camera, and screen capture. Cargo Packager merges these entries with its generated app metadata. [`packaging/macos/entitlements.plist`](../packaging/macos/entitlements.plist) grants audio input and camera access when a hardened-runtime app is signed. Screen recording also requires the user's macOS permission.
 
+Ordinary hosted DMG validation applies an ad hoc resource seal before creating
+the disk image. The installed copy must pass strict code verification and match
+the packaged app tree before launch. This local seal uses no certificate or
+timestamp service. The installer and update archive remain unsigned for
+distribution.
+
 For a release candidate, sign with a Developer ID Application identity, notarize, then inspect the actual bundle:
 
 ```sh
