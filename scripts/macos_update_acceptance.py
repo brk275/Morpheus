@@ -29,16 +29,20 @@ import time
 import tomllib
 
 if __package__:
+    from . import macos_package_tools as tools
     from . import macos_package_ui as owned, package as packaging, native_notices as notices
     from . import package_smoke as smoke, prepare_macos_update as payload
-    from .package_revision import expected_revision, verify_checkout, versioned_source_bytes, verify_versioned_export
+    from .package_revision import (MAX_EXPORT_BYTES, expected_revision, source_export_members,
+                                   verify_checkout, versioned_source_bytes, verify_versioned_export)
 else:
+    import macos_package_tools as tools
     import macos_package_ui as owned
     import package as packaging
     import native_notices as notices
     import package_smoke as smoke
     import prepare_macos_update as payload
-    from package_revision import expected_revision, verify_checkout, versioned_source_bytes, verify_versioned_export
+    from package_revision import (MAX_EXPORT_BYTES, expected_revision, source_export_members,
+                                 verify_checkout, versioned_source_bytes, verify_versioned_export)
 
 CASES = ("upgrade", "invalid_signature", "tampered_stage", "prepared_restart",
          "after_apply_recovery", "trial_failure_rollback")
@@ -65,7 +69,22 @@ SCANNER_SHA256 = {
     "x86_64": "cee01fea7173f1b779dff188e1c26ecbcb4027d394acc573b23aaf0be260e291",
 }
 MAX_LOG = 64 * 1024 * 1024
-MAX_ARCHIVE = 64 * 1024 * 1024
+# The controller starts the clock just after checkout, before provisioning.
+# Leave room on either end for checkout and final scans / ownership cleanup.
+CHECKOUT_ALLOWANCE = 90
+CLEANUP_ALLOWANCE = 8 * 60
+WORK_SECONDS = 150 * 60 - CHECKOUT_ALLOWANCE - CLEANUP_ALLOWANCE
+# These are admission minima. Each stage can use slack left by earlier
+# stages, subject to its existing per-tool caps and the shared deadline.
+REBUILD_RESERVE = 15 * 60
+NOTICE_RESERVE = 60
+SEAL_RESERVE = 60
+ARCHIVE_RESERVE = 30
+SIGNER_RESERVE = 30
+CASE_RESERVE = 50
+TRANSACTION_RESERVE = len(CASES) * CASE_RESERVE
+SIGNING_RESERVE = 2 * SIGNER_RESERVE + TRANSACTION_RESERVE
+MAX_ARCHIVE = MAX_EXPORT_BYTES
 MARKER_BYTES = b'{"passed":true}\n'
 APP = Path("Contents/MacOS/morpheus-app")
 STATE = ".Morpheus.app.morpheus-update"
@@ -84,6 +103,29 @@ class Refused(RuntimeError):
 def require(condition):
     if not condition:
         raise Refused("mac_update_acceptance")
+
+
+def work_deadline(environment):
+    # Python's monotonic clock is system-wide on the supported Mac runtime.
+    # An older controller cannot silently restart the budget at driver entry.
+    value = environment.get("MORPHEUS_MAC_JOB_START_NS", "")
+    require(type(value) is str and re.fullmatch(r"[1-9][0-9]{0,18}", value))
+    start = int(value)
+    require(0 <= time.monotonic_ns() - start < WORK_SECONDS * 1_000_000_000)
+    return start / 1_000_000_000 + WORK_SECONDS
+
+
+def require_window(deadline, reserve=0):
+    require(time.monotonic() + reserve < deadline)
+
+
+def build_cutoff(deadline, index):
+    # Both packages need sealing and archive checks. The first must also leave
+    # time for notice preparation and the actual second compiler invocation.
+    require(index in (1, 2))
+    finish = SEAL_RESERVE + ARCHIVE_RESERVE
+    second = NOTICE_RESERVE + REBUILD_RESERVE + finish if index == 1 else 0
+    return deadline - SIGNING_RESERVE - ARCHIVE_RESERVE - second - finish
 
 
 def digest(path):
@@ -138,6 +180,18 @@ def hosted_guard(explicit, environment=None, event=None):
             and owner.get("login") == sender.get("login") == "brk275"
             and type(owner.get("id")) is int and owner["id"] > 0 and sender.get("id") == owner["id"]
             and environment.get("GITHUB_ACTOR_ID") == str(owner["id"]))
+    inputs = event.get("inputs")
+    require(environment.get("GITHUB_REF") == "refs/heads/main" and type(inputs) is dict)
+    arch = {"arm64": "macos-arm64", "x86_64": "macos-x64"}[platform.machine()]
+    require(inputs.get("platform") in ("macos", arch)
+            and (inputs.get("native_updates") is True or inputs.get("native_updates") == "true")
+            and not inputs.get("owner_age_recipient")
+            and all(inputs.get(key) is False or inputs.get(key) == "false"
+                    for key in ("appimage_updates", "appimage_capture", "source_bundle")))
+    selected = environment.get("MORPHEUS_PACKAGE_SOURCE_REVISION", "")
+    requested = inputs.get("source_revision")
+    require(re.fullmatch(r"[0-9a-f]{40}", selected)
+            and (requested == selected or requested == "" and selected == environment.get("GITHUB_SHA")))
     forbidden = {"CARGO_PACKAGER_SIGN_PRIVATE_KEY", "CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD",
                  "MORPHEUS_UPDATE_FEED", "MORPHEUS_UPDATE_PUBLIC_KEY", "MORPHEUS_TIMELINE_ACCEPTANCE_BUILD",
                  "MORPHEUS_MAC_UPDATE_ACCEPTANCE_BUILD", "MORPHEUS_MAC_UPDATE_ACCEPTANCE_PLAN",
@@ -161,7 +215,8 @@ def execution_environment(environment):
 
 
 class Commands:
-    def __init__(self, root, environment):
+    def __init__(self, root, environment, *, deadline):
+        self.deadline = deadline
         self.root, self.environment = root, environment
         self.logs = private_new(root / "logs")
         self.sequence = 0
@@ -169,21 +224,26 @@ class Commands:
         self.helper_observers = []
         self.cleanup_failed = False
 
-    def start(self, argv, *, cwd=None, extra=None):
+    def start(self, argv, *, cwd=None, extra=None, cutoff=None, minimum=0):
+        deadline = self.deadline if cutoff is None else min(self.deadline, cutoff)
+        require_window(deadline, minimum)
         self.sequence += 1
         path = self.logs / f"{self.sequence:03d}.log"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as output:
+            require_window(deadline, minimum)
             process = subprocess.Popen(argv, cwd=cwd, env=self.environment | (extra or {}),
                                        stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                        start_new_session=True)
         self.pending.append(process)
         return process, path
 
-    def finish(self, process, path, *, seconds, allow_stop=False):
+    def finish(self, process, path, *, seconds, allow_stop=False, cutoff=None):
         failure, terminal = None, False
         try:
-            deadline = time.monotonic() + seconds
+            deadline = min(self.deadline, time.monotonic() + seconds)
+            if cutoff is not None:
+                deadline = min(deadline, cutoff)
             # Do not reap until owned-group cleanup proves empty. A poll or
             # log-bound failure is just as terminal for a build/signer command
             # as a deadline; every such failure must stop its retained group.
@@ -194,7 +254,7 @@ class Commands:
                     break
                 require(path.lstat().st_size <= MAX_LOG and time.monotonic() < deadline)
                 time.sleep(0.05)
-            require(path.lstat().st_size <= MAX_LOG and status == 0)
+            require(path.lstat().st_size <= MAX_LOG and status == 0 and time.monotonic() < deadline)
         except BaseException as error:
             failure = error
         finally:
@@ -212,9 +272,10 @@ class Commands:
         if failure is not None:
             raise failure
 
-    def run(self, argv, *, cwd=None, extra=None, seconds=180):
-        process, path = self.start(argv, cwd=cwd, extra=extra)
-        self.finish(process, path, seconds=seconds, allow_stop=True)
+    def run(self, argv, *, cwd=None, extra=None, seconds=180, cutoff=None, minimum=0):
+        process, path = self.start(argv, cwd=cwd, extra=extra, cutoff=cutoff, minimum=minimum)
+        self.finish(process, path, seconds=seconds, allow_stop=True, cutoff=cutoff)
+        require_window(self.deadline if cutoff is None else min(self.deadline, cutoff))
         return path
 
     def finish_actor(self, process, path, *, seconds=180, expected=0):
@@ -223,7 +284,7 @@ class Commands:
         # retained kernel registration. This is not a group-drain assertion.
         failure, terminal = None, False
         try:
-            deadline = time.monotonic() + seconds
+            deadline = min(self.deadline, time.monotonic() + seconds)
             while True:
                 status = smoke.process_status(process)
                 if status is not None:
@@ -231,7 +292,7 @@ class Commands:
                     break
                 require(path.lstat().st_size <= MAX_LOG and time.monotonic() < deadline)
                 time.sleep(0.05)
-            require(path.lstat().st_size <= MAX_LOG)
+            require(path.lstat().st_size <= MAX_LOG and time.monotonic() < deadline)
         except BaseException as error:
             failure = error
         finally:
@@ -329,7 +390,7 @@ class HelperExit:
 
     def finish(self, *, expected, seconds=420):
         try:
-            deadline = time.monotonic() + seconds
+            deadline = min(self.commands.deadline, time.monotonic() + seconds)
             while True:
                 remaining = deadline - time.monotonic()
                 require(remaining > 0)
@@ -337,7 +398,7 @@ class HelperExit:
                 if not events:
                     continue
                 status = self.record_terminal(events)
-                require(status == expected)
+                require(status == expected and time.monotonic() < deadline)
                 return
         except BaseException:
             if not self.terminal:
@@ -348,36 +409,35 @@ class HelperExit:
 
 
 def export_source(commands, source, revision):
+    cutoff = build_cutoff(commands.deadline, 1) - NOTICE_RESERVE - REBUILD_RESERVE
+    require_window(cutoff)
     verify_checkout(source, revision)
     archive = commands.root / "source.tar"
     commands.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "archive",
-                  "--format=tar", "--output=" + str(archive), revision], cwd=source)
+                  "--format=tar", "--output=" + str(archive), revision], cwd=source,
+                 cutoff=cutoff)
     data = bounded(archive, MAX_ARCHIVE)
+    members = source_export_members(data)
     # Authenticate the complete exported source before any build. The existing
     # validator rejects symlinks, foreign paths and arbitrary version exclusions.
     exports = []
     for index, variant in enumerate(app_versions(source), 1):
         destination = private_new(commands.root / f"source-{index}")
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
-            names, expanded = set(), 0
-            for member in tar:
+            for member in members:
+                require_window(cutoff)
                 pure = Path(member.name)
-                require(not pure.is_absolute() and ".." not in pure.parts and "\\" not in member.name
-                        and str(pure) == member.name.rstrip("/") and (member.isdir() or member.isfile())
-                        and member.name not in names and len(names) < 5000)
-                names.add(member.name)
                 path = destination / pure
                 if member.isdir():
                     path.mkdir(mode=0o755, parents=True, exist_ok=True)
                 else:
-                    expanded += member.size
-                    require(member.size <= 8 * 1024 * 1024 and expanded <= MAX_ARCHIVE)
                     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
                     blob = tar.extractfile(member).read(member.size + 1)
                     require(len(blob) == member.size)
                     private_write(path, versioned_source_bytes(member.name, blob, variant))
                     path.chmod(0o755 if member.mode & 0o111 else 0o644)
         verify_versioned_export(destination, data, variant)
+        require_window(cutoff)
         exports.append(destination)
     archive.unlink()
     return exports
@@ -391,6 +451,8 @@ def app_versions(source):
 
 
 def build_bundle(commands, source, target, version, nonce, index, notice_bundle, notice_receipt, revision):
+    cutoff = build_cutoff(commands.deadline, index)
+    require_window(cutoff, NOTICE_RESERVE + REBUILD_RESERVE)
     artifact = private_new(commands.root / f"package-{index}")
     config = packaging.package_config(source, platform="darwin")
     require(config["before-packaging-command"]
@@ -400,41 +462,55 @@ def build_bundle(commands, source, target, version, nonce, index, notice_bundle,
     config.update({"version": version, "out-dir": str(artifact), "binaries-dir": str(target / "release")})
     formats = packaging.macos_update_formats(config, "app")
     notice_dir = private_new(commands.root / f"notices-{index}")
+    require_window(cutoff, REBUILD_RESERVE)
     notice_contents = notices.prepare(notice_bundle, notice_receipt, notice_dir,
                                      revision=revision, platform="darwin", version=version, working=source)
+    require_window(cutoff, REBUILD_RESERVE)
     config["resources"] = list(config["resources"]) + [
         {"src": str(notice_dir / name), "target": name} for name in notices.NAMES]
     # Exactly one existing before-packaging build for this version. DMG/UI QA
     # remains unchanged and separate; this route retains its actual .app bytes.
     commands.run(["cargo", "packager", "--release", "--config", json.dumps(config), "--formats", formats],
                  cwd=source, extra={"CARGO_TARGET_DIR": str(target), "MORPHEUS_MAC_UPDATE_ACCEPTANCE_BUILD": nonce},
-                 seconds=3300)
+                 seconds=6300 if index == 1 else 3300, cutoff=cutoff, minimum=REBUILD_RESERVE)
+    require_window(cutoff)
+    tools.seal_preview(artifact / "Morpheus.app")
+    require_window(cutoff + SEAL_RESERVE)
     arch = {"arm64": "aarch64", "x86_64": "x86_64"}[platform.machine()]
     receipt = payload.prepare_update(artifact / "Morpheus.app", artifact / "Morpheus.app.tar.gz",
                                      version=version, arch=arch, root=source, notice_contents=notice_contents)
+    require_window(cutoff + SEAL_RESERVE + ARCHIVE_RESERVE)
     metadata = payload.binary_identity(payload._read(artifact / "Morpheus.app" / APP, payload.MAX_ARCHIVE_BYTES), version, arch)
     require(receipt["bundle_sha256"] == payload._snapshot(artifact / "Morpheus.app")["tree_sha256"]
             and receipt["persistence"] == metadata["persistence"])
+    require_window(cutoff + SEAL_RESERVE + ARCHIVE_RESERVE)
     return artifact, receipt, metadata
 
 
 def sign_payload(commands, archive):
     # Official pinned Packager signer; no private key is read by this driver,
     # passed on argv, included in a report or used outside the private root.
+    cutoff = commands.deadline - TRANSACTION_RESERVE
+    require_window(cutoff, 2 * SIGNER_RESERVE)
     keys = private_new(commands.root / "keys")
     key = keys / "disposable"
     commands.run(["cargo", "packager", "signer", "generate", "--ci", "--path", str(key)],
-                 extra={"CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD": ""})
+                 extra={"CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD": ""},
+                 cutoff=cutoff - SIGNER_RESERVE, minimum=SIGNER_RESERVE)
+    require_window(cutoff, SIGNER_RESERVE)
     for path in (key, key.with_name(key.name + ".pub")):
         require(path.is_file() and not path.is_symlink())
         path.chmod(0o600)
     commands.run(["cargo", "packager", "signer", "sign", str(archive)],
-                 extra={"CARGO_PACKAGER_SIGN_PRIVATE_KEY": str(key), "CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD": ""})
+                 extra={"CARGO_PACKAGER_SIGN_PRIVATE_KEY": str(key), "CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD": ""},
+                 cutoff=cutoff, minimum=SIGNER_RESERVE)
+    require_window(cutoff)
     public = bounded(key.with_name(key.name + ".pub"), 4096).decode("ascii").strip()
     signature_path = archive.with_name(archive.name + ".sig")
     signature_path.chmod(0o600)
     signature = bounded(signature_path, 4096).decode("ascii").strip()
     require(all(re.fullmatch(r"[A-Za-z0-9+/=]+", value) for value in (public, signature)))
+    require_window(cutoff)
     return public, signature
 
 
@@ -469,12 +545,13 @@ def event_seen(root, token):
         return False
 
 
-def wait_event(root, token, process, log, seconds=160):
-    deadline = time.monotonic() + seconds
+def wait_event(root, token, process, log, *, cutoff, seconds=160):
+    deadline = min(cutoff, time.monotonic() + seconds)
     while not event_seen(root, token):
         require(smoke.process_status(process) is None and log.lstat().st_size <= MAX_LOG
                 and time.monotonic() < deadline)
         time.sleep(0.05)
+    require(time.monotonic() < deadline)
 
 
 def tamper_staged_resource(root):
@@ -493,10 +570,14 @@ def tamper_staged_resource(root):
 
 def run_case(commands, case, old, old_receipt, new_receipt, public, signature, nonce):
     require(case in CASES)
+    require_window(commands.deadline)
     root = private_new(commands.root / case)
     private_new(root / "events")
     installed = root / "Morpheus.app"
     copy_bundle(old / "Morpheus.app", installed, old_receipt["bundle_sha256"])
+    require_window(commands.deadline)
+    tools.verify_seal(installed)
+    require_window(commands.deadline)
     plan = {"schema": 1, "nonce": nonce, "case": case, "old_version": old_receipt["version"],
             "new_version": new_receipt["version"], "old_tree_sha256": old_receipt["bundle_sha256"],
             "new_tree_sha256": new_receipt["bundle_sha256"], "archive_sha256": new_receipt["sha256"],
@@ -506,7 +587,7 @@ def run_case(commands, case, old, old_receipt, new_receipt, public, signature, n
     process, log = commands.start([str(installed / APP), "--morpheus-mac-qa-prepare"], extra=actor_env)
     observer = None
     if case in {"tampered_stage", "prepared_restart"}:
-        wait_event(root, "prepared", process, log)
+        wait_event(root, "prepared", process, log, cutoff=commands.deadline)
         require(not event_seen(root, "helper_ready_lease_held"))
         if case == "tampered_stage":
             tamper_staged_resource(root)
@@ -518,7 +599,7 @@ def run_case(commands, case, old, old_receipt, new_receipt, public, signature, n
             commands.finish_actor(process, log, expected=-signal.SIGKILL)
             process, log = commands.start([str(installed / APP)], extra=actor_env)
     if case in HELPER_CASES:
-        wait_event(root, "helper_ticket_ready", process, log)
+        wait_event(root, "helper_ticket_ready", process, log, cutoff=commands.deadline)
         observer = HelperExit(commands, process, root, nonce, old_receipt, new_receipt)
         private_write(root / "events/helper_observer_armed", MARKER_BYTES)
     commands.finish_actor(process, log, seconds=420)
@@ -537,6 +618,9 @@ def run_case(commands, case, old, old_receipt, new_receipt, public, signature, n
             journal = json.loads(bounded(root / STATE / "journal.json", 16 * 1024), object_pairs_hook=closed_object)
             require(journal["phase"] == "Committed" and journal["new_hash"] == new_receipt["bundle_sha256"]
                     and payload._snapshot(root / STATE / "previous.app")["tree_sha256"] == old_receipt["bundle_sha256"])
+            require_window(commands.deadline)
+            tools.verify_seal(root / STATE / "previous.app")
+            require_window(commands.deadline)
         if case in {"upgrade", "tampered_stage", "after_apply_recovery"}:
             restarted, restart_log = commands.start([str(installed / APP)], extra=actor_env)
             commands.finish_actor(restarted, restart_log, seconds=420)
@@ -545,6 +629,9 @@ def run_case(commands, case, old, old_receipt, new_receipt, public, signature, n
             and not (root / STATE / "journal.json").exists()
             and not (root / STATE / "previous.app").exists()
             and not (root / STATE / "next.app").exists())
+    require_window(commands.deadline)
+    tools.verify_seal(installed)
+    require_window(commands.deadline)
     if case == "upgrade":
         private_write(root / "events/upgrade_and_committed_restart", MARKER_BYTES)
     elif case in {"tampered_stage", "trial_failure_rollback"}:
@@ -556,8 +643,24 @@ def run_case(commands, case, old, old_receipt, new_receipt, public, signature, n
     return True
 
 
+def run_transactions(commands, report, old, old_receipt, new_receipt, public, signature, nonce):
+    deadline = commands.deadline
+    try:
+        for index, case in enumerate(CASES, 1):
+            report["stage"] = case
+            # Actor, marker and kernel waits share this cutoff. Earlier cases
+            # may spend slack, but may not borrow from the remaining cases.
+            commands.deadline = deadline - (len(CASES) - index) * CASE_RESERVE
+            require_window(commands.deadline, CASE_RESERVE)
+            passed = run_case(commands, case, old, old_receipt, new_receipt, public, signature, nonce)
+            require_window(commands.deadline)
+            report["checks"][case] = passed
+    finally:
+        commands.deadline = deadline
+
+
 def wait_helper_event(root, token, observer):
-    deadline = time.monotonic() + 180
+    deadline = min(observer.commands.deadline, time.monotonic() + 180)
     while not event_seen(root, token):
         require(time.monotonic() < deadline)
         # The helper has a retained immutable registration. An early terminal
@@ -567,6 +670,7 @@ def wait_helper_event(root, token, observer):
             observer.record_terminal(early)
             raise Refused("mac_update_acceptance")
         time.sleep(0.05)
+    require(time.monotonic() < deadline)
 
 
 def scan_logs(commands, scanner):
@@ -633,6 +737,9 @@ def main():
     commands, root, completed = None, None, False
     try:
         hosted_guard(args.execute_on_free_hosted_runner)
+        deadline = work_deadline(os.environ)
+        preflight = build_cutoff(deadline, 1) - NOTICE_RESERVE - REBUILD_RESERVE
+        require_window(preflight)
         smoke.require_nonreaping_wait()
         source = args.source.resolve(strict=True)
         require(source == ROOT and source.is_dir())
@@ -649,9 +756,9 @@ def main():
         private_new(root / "tmp")
         private_new(root / "payload")
         environment = execution_environment(os.environ) | {"TMPDIR": str(root / "tmp"), "RUST_LOG": "warn", "RUST_BACKTRACE": "0"}
-        commands = Commands(root, environment)
+        commands = Commands(root, environment, deadline=deadline)
         commands.scanner = scanner
-        version_log = commands.run(["cargo", "packager", "--version"])
+        version_log = commands.run(["cargo", "packager", "--version"], cutoff=preflight)
         scan_logs(commands, scanner)
         require(bounded(version_log, 4096).strip() == b"cargo-packager 0.11.8")
         report["stage"] = "export"
@@ -667,16 +774,17 @@ def main():
         require(old_identity["persistence"] == new_identity["persistence"]
                 and old_receipt["bundle_sha256"] != new_receipt["bundle_sha256"])
         report["checks"]["same_instrumented_cohort"] = True
+        require_window(deadline, ARCHIVE_RESERVE + SIGNING_RESERVE)
         archive = root / "payload/Morpheus.app.tar.gz"
         shutil.copyfile(new / "Morpheus.app.tar.gz", archive)
         archive.chmod(0o600)
         require(digest(archive) == new_receipt["sha256"])
+        require_window(deadline, SIGNING_RESERVE)
         report["stage"] = "signing"
         public, signature = sign_payload(commands, archive)
         report["checks"]["official_disposable_signer"] = True
-        for case in CASES:
-            report["stage"] = case
-            report["checks"][case] = run_case(commands, case, old, old_receipt, new_receipt, public, signature, nonce)
+        run_transactions(commands, report, old, old_receipt, new_receipt, public, signature, nonce)
+        report["checks"]["installed_resource_seals"] = True
         report["checks"]["synthetic_parent_kernel_exit"] = True
         report["checks"]["owned_helper_kernel_exit"] = True
         report["checks"]["no_cleanup_after_apply_interruption"] = True
@@ -684,6 +792,7 @@ def main():
         report["source_revision"] = revision
         report["artifacts"] = [{key: receipt[key] for key in ("version", "arch", "persistence", "sha256", "bundle_sha256")}
                                for receipt in (old_receipt, new_receipt)]
+        require(time.monotonic() < deadline)
         completed = True
     except Exception:
         # Details and exceptions can contain user/toolchain paths. The private

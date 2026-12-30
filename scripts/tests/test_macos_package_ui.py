@@ -25,17 +25,27 @@ PID = 4242
 
 class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
     def environment(self):
-        return HOSTED | {"GITHUB_REPOSITORY": "brk275/Morpheus", "GITHUB_EVENT_NAME": "workflow_dispatch",
+        return HOSTED | {"GITHUB_REF": "refs/heads/main", "MORPHEUS_PACKAGE_SOURCE_REVISION": "a" * 40,
+                         "GITHUB_REPOSITORY": "brk275/Morpheus", "GITHUB_EVENT_NAME": "workflow_dispatch",
                          "GITHUB_ACTOR": "brk275", "GITHUB_TRIGGERING_ACTOR": "brk275", "GITHUB_ACTOR_ID": "42"}
 
     def event(self):
-        return {"repository": {"private": False, "full_name": "brk275/Morpheus",
+        return {"inputs": {"platform": "macos", "native_updates": "true", "source_revision": "a" * 40,
+                           "appimage_updates": "false", "appimage_capture": "false", "source_bundle": "false"},
+                "repository": {"private": False, "full_name": "brk275/Morpheus",
                                "owner": {"login": "brk275", "id": 42}}, "sender": {"login": "brk275", "id": 42}}
 
     def test_synthetic_execution_requires_explicit_public_owned_standard_mac_runner(self):
         with patch.object(update_qa.sys, "platform", "darwin"), patch.object(update_qa.platform, "machine", return_value="arm64"), \
                 patch.object(update_qa.os, "getuid", return_value=501, create=True), patch.object(update_qa.os, "geteuid", return_value=501, create=True):
             update_qa.hosted_guard(True, self.environment(), self.event())
+            for patch_inputs in ({"platform": "macos-x64"}, {"native_updates": False},
+                                 {"source_revision": "b" * 40}, {"source_bundle": "true"},
+                                 {"owner_age_recipient": "unexpected"}):
+                event = self.event()
+                event["inputs"].update(patch_inputs)
+                with self.assertRaises(update_qa.Refused):
+                    update_qa.hosted_guard(True, self.environment(), event)
             private = self.event()
             private["repository"]["private"] = True
             wrong_sender = self.event()
@@ -69,8 +79,94 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
         self.assertFalse({"DYLD_IMAGE_SUFFIX", "MORPHEUS_UPDATE_PUBLIC_KEY", "GITHUB_TOKEN",
                           "MORPHEUS_MAC_UPDATE_ACCEPTANCE_PLAN", "RUSTFLAGS"}.intersection(selected))
 
+    def test_work_deadline_charges_provisioning_and_rejects_missing_or_stale_clocks(self):
+        name = "MORPHEUS_MAC_JOB_START_NS"
+        second = 1_000_000_000
+        start = 20000
+        env = {name: str(start * second)}
+        with patch.object(update_qa.time, "monotonic_ns", return_value=(start + 703) * second):
+            deadline = update_qa.work_deadline(env)
+            self.assertEqual(deadline, start + 150 * 60 - update_qa.CHECKOUT_ALLOWANCE - update_qa.CLEANUP_ALLOWANCE)
+            self.assertGreater(deadline - (start + 703), 7246)
+            for bad in ({}, {name: "0"}, {name: "+1"}, {name: "123\n"}, {name: 5},
+                        {name: str((start + 704) * second)}, {name: str((start - 150 * 60) * second)}):
+                with self.subTest(clock=bad), self.assertRaises(update_qa.Refused):
+                    update_qa.work_deadline(bad)
+        self.assertNotIn(name, update_qa.execution_environment(env))
+
+    def test_second_notice_preparation_cannot_spend_the_rebuild_window(self):
+        commands = Mock(root=Path("/synthetic"), deadline=10000)
+        first = update_qa.build_cutoff(commands.deadline, 1)
+        second = update_qa.build_cutoff(commands.deadline, 2)
+        self.assertGreaterEqual(second - first, update_qa.SEAL_RESERVE + update_qa.ARCHIVE_RESERVE
+                                + update_qa.NOTICE_RESERVE + update_qa.REBUILD_RESERVE)
+        self.assertGreaterEqual(commands.deadline - second, update_qa.SEAL_RESERVE + 2 * update_qa.ARCHIVE_RESERVE
+                                + 2 * update_qa.SIGNER_RESERVE + update_qa.TRANSACTION_RESERVE)
+        latest_start = second - update_qa.REBUILD_RESERVE
+        now = [latest_start - update_qa.NOTICE_RESERVE - 1]
+        config = {"before-packaging-command": "cargo build --release --locked -p morpheus-app --features native-calls",
+                  "macos": {"info-plist-path": "packaging/macos/Info.plist",
+                            "entitlements": "packaging/macos/entitlements.plist"}}
+
+        def slow_notice(*args, **kwargs):
+            now[0] = latest_start
+
+        with patch.object(update_qa.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(update_qa, "private_new"), \
+                patch.object(update_qa.packaging, "package_config", return_value=config), \
+                patch.object(update_qa.packaging, "macos_update_formats", return_value="app"), \
+                patch.object(update_qa.notices, "prepare", side_effect=slow_notice) as prepare:
+            with self.assertRaises(update_qa.Refused):
+                update_qa.build_bundle(commands, Path("/source"), Path("/target"), "0.1.0-updateqa.2",
+                                       NONCE, 2, None, None, "a" * 40)
+            prepare.assert_called_once()
+            commands.run.assert_not_called()
+
+    def test_signer_and_case_overruns_stop_before_the_next_stage(self):
+        commands = Mock(root=Path("/synthetic"), deadline=10000)
+        cutoff = commands.deadline - update_qa.TRANSACTION_RESERVE
+        with patch.object(update_qa, "private_new", return_value=commands.root), \
+                patch.object(update_qa.time, "monotonic", side_effect=[0, cutoff - update_qa.SIGNER_RESERVE]):
+            with self.assertRaises(update_qa.Refused):
+                update_qa.sign_payload(commands, commands.root / "archive")
+        commands.run.assert_called_once()
+        self.assertEqual(commands.run.call_args.kwargs["cutoff"], cutoff - update_qa.SIGNER_RESERVE)
+        report = {"checks": {}}
+        with patch.object(update_qa, "run_case", return_value=True) as case, \
+                patch.object(update_qa.time, "monotonic", side_effect=[0, cutoff + update_qa.CASE_RESERVE]):
+            with self.assertRaises(update_qa.Refused):
+                update_qa.run_transactions(commands, report, None, None, None, None, None, NONCE)
+        case.assert_called_once()
+        self.assertEqual(commands.deadline, 10000)
+        self.assertEqual(report, {"stage": "upgrade", "checks": {}})
+
+    def test_exhausted_build_reserve_prevents_launch(self):
+        commands = object.__new__(update_qa.Commands)
+        commands.deadline = 500
+        with patch.object(update_qa.time, "monotonic", return_value=200), patch.object(
+                update_qa.subprocess, "Popen") as launch:
+            with self.assertRaises(update_qa.Refused):
+                commands.run(["cargo"], seconds=3300, cutoff=commands.deadline - update_qa.TRANSACTION_RESERVE)
+            launch.assert_not_called()
+
+    def test_late_tool_exit_is_drained_even_when_shared_budget_expires_first(self):
+        for deadline, cutoff in [(500, 200), (200, None)]:
+            commands = object.__new__(update_qa.Commands)
+            commands.deadline = deadline
+            process, log = Mock(), Mock()
+            log.lstat.return_value.st_size = 0
+            commands.pending = [process]
+            with self.subTest(deadline=deadline), patch.object(update_qa.time, "monotonic", side_effect=[195, 201]), \
+                    patch.object(update_qa.smoke, "process_status", return_value=0), \
+                    patch.object(update_qa.owned, "stop_group") as stop:
+                with self.assertRaises(update_qa.Refused):
+                    commands.finish(process, log, seconds=3300, allow_stop=True, cutoff=cutoff)
+                stop.assert_called_once_with(process)
+                self.assertEqual(commands.pending, [])
+
     def test_actor_deadline_preserves_owned_monitor_without_killing_orphan_pids(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(returncode=None), Mock()
         log.lstat.return_value.st_size = 0
         with patch.object(update_qa.smoke, "process_status", return_value=None), \
@@ -82,6 +178,7 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
 
     def test_nonactor_log_bound_failure_stops_and_drains_its_retained_group(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(returncode=None), Mock()
         commands.pending, commands.cleanup_failed = [process], False
         log.lstat.return_value.st_size = update_qa.MAX_LOG + 1
@@ -96,6 +193,7 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
 
     def test_nonactor_poll_failure_retains_original_error_and_marks_failed_group_cleanup(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(returncode=None), Mock()
         commands.pending, commands.cleanup_failed = [process], False
         original, cleanup = OSError("fixture polling error"), OSError("fixture cleanup error")
@@ -110,6 +208,7 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
 
     def test_successful_nonactor_still_fails_when_owned_group_drain_cannot_be_proved(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(returncode=None), Mock()
         commands.pending, commands.cleanup_failed = [process], False
         log.lstat.return_value.st_size = 0
@@ -124,6 +223,7 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
 
     def test_live_actor_log_bound_failure_preserves_its_monitor_and_helper_ownership(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(returncode=None), Mock()
         commands.pending, commands.cleanup_failed = [process], False
         log.lstat.return_value.st_size = update_qa.MAX_LOG + 1
@@ -156,6 +256,7 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX owned-child observation")
     def test_terminal_synthetic_actor_is_reaped_without_group_or_orphan_pid_signal(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(pid=PID, returncode=None), Mock()
         process.wait.return_value = 0
         log.lstat.return_value.st_size = 0
@@ -206,7 +307,8 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
         observer = object.__new__(update_qa.HelperExit)
         observer.pid, observer.cookie, observer.terminal = PID + 1, 17, False
         observer.queue = Mock()
-        observer.commands = types.SimpleNamespace(helper_observers=[observer], cleanup_failed=False)
+        observer.commands = types.SimpleNamespace(helper_observers=[observer], cleanup_failed=False,
+                                                 deadline=float("inf"))
         return observer
 
     def kernel_event(self, **changes):

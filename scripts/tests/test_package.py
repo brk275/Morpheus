@@ -76,6 +76,27 @@ class MacPackagerToolsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 macos_package_tools.hosted_guard(environment)
 
+    def test_ordinary_seal_requires_hosted_app_then_dmg_and_rejects_links(self):
+        with mock.patch.object(macos_package_tools.sys, "platform", "linux"), \
+                mock.patch.object(macos_package_tools.subprocess, "run") as run:
+            with self.assertRaises(ValueError):
+                macos_package_tools.seal_for_dmg({})
+            run.assert_not_called()
+        env = {"CARGO_PACKAGER_FORMATS": "app,dmg", "CARGO_PACKAGER_FORMAT": "app"}
+        with mock.patch.object(macos_package_tools, "hosted_guard"), \
+                mock.patch.object(macos_package_tools, "directory"), \
+                mock.patch.object(mac_update, "_snapshot", return_value={"records": [
+                    {"path": mac_update.EXECUTABLE, "kind": "link"}]}) as snapshot, \
+                mock.patch.object(macos_package_tools.subprocess, "run") as run:
+            macos_package_tools.seal_for_dmg(env)
+            with self.assertRaises(ValueError):
+                macos_package_tools.seal_for_dmg(dict(env, CARGO_PACKAGER_FORMATS="dmg"))
+            snapshot.assert_not_called()
+            with self.assertRaises(ValueError):
+                macos_package_tools.seal_for_dmg(dict(env, CARGO_PACKAGER_FORMAT="dmg"))
+            snapshot.assert_called_once()
+            run.assert_not_called()
+
     def test_closed_json_rejects_duplicate_keys(self):
         with self.assertRaises(ValueError):
             macos_package_tools.unique_json(b'{"schema":1,"schema":1}')
