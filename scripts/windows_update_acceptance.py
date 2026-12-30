@@ -216,6 +216,7 @@ class Commands:
         self.root, self.environment = root, environment
         self.logs = root / "logs"; self.logs.mkdir()
         self.sequence = 0
+        self.target_identity = None
         self.build_substage = "unavailable"
         self.failed_command = None
         # Closed observations only; never retain command text or private output.
@@ -319,7 +320,7 @@ class Commands:
         # ordinary installer/actor commands retain their natural-drain policy.
         expected = checked(Path(self.environment["RUSTUP_HOME"]) /
                            "toolchains/1.99.0-x86_64-pc-windows-msvc/bin/cargo.exe")
-        require(Path(cargo) == expected and Path(target) == self.root / "native-target"
+        require(Path(cargo) == expected and Path(target) == self.root.parent / "t"
                 and Path(exported).parent == self.root and Path(exported).name in {"old-source", "new-source"})
         self.failed_command = None
         status = None
@@ -387,6 +388,9 @@ _BUILD_SUBSTAGES = frozenset(("unavailable", "source_export", "notices_prepare",
 
 
 
+_CLEANUP_GUARDS = {"walk", "inventory", "compiler_link", "fixture_link", "compiler_reparse"}
+
+
 def _cleanup_refusal_diagnostic(error):
     os_errors = {OSError, PermissionError, FileNotFoundError, FileExistsError,
                  NotADirectoryError, IsADirectoryError, InterruptedError, TimeoutError,
@@ -395,6 +399,8 @@ def _cleanup_refusal_diagnostic(error):
                  ProcessLookupError}
     category = "os_error" if type(error) in os_errors else (
         "guard" if type(error) is Failure else "value_error" if type(error) is ValueError else "other")
+    if type(error) is CleanupGuard and type(error.reason) is str and error.reason in _CLEANUP_GUARDS:
+        category = error.reason
     values = {"errno": None, "winerror": None}
     if category == "os_error":
         for name in values:
@@ -428,7 +434,7 @@ def gate_failure_diagnostic(commands, stage, cleanup_phase, scanned, cleaned, cl
             or (cleanup_refusal is not None and (type(cleanup_refusal) is not dict
                 or set(cleanup_refusal) != {"category", "errno", "winerror"}
                 or type(cleanup_refusal["category"]) is not str
-                or cleanup_refusal["category"] not in {"os_error", "guard", "value_error", "other"}
+                or cleanup_refusal["category"] not in ({"os_error", "guard", "value_error", "other"} | _CLEANUP_GUARDS)
                 or any(v is not None and (type(v) is not int or not 0 <= v <= 65535)
                        for v in (cleanup_refusal["errno"], cleanup_refusal["winerror"]))))
             or type(counts) is not dict or set(counts) != {"success", "exit_one", "other_exit", "timeout", "refusal"}
@@ -572,7 +578,20 @@ def build(commands, source, archive, version, nonce, label, cargo, notice_bundle
     commands.build_substage = "notices_prepare"
     notice_contents=notices.prepare(notice_bundle,notice_receipt,notice_dir,revision=reviewed,
                                     platform="win32",version=version,working=exported)
-    target = commands.root/"native-target"
+    # Keep MSVC include paths short. scratch embeds Cargo's OUT_DIR and
+    # the verified WebRTC SDK adds its own nested header tree below it.
+    target = commands.root.parent / "t"
+    security = notice_source.S.windows_security()
+    if label == "old":
+        require(commands.target_identity is None)
+        security.private_directory(target)
+        info = target.lstat()
+        commands.target_identity = (info.st_dev, info.st_ino)
+    else:
+        require(label == "new" and commands.target_identity is not None)
+        security.path(target, directory=True, private=True)
+        info = target.lstat()
+        require((info.st_dev, info.st_ino) == commands.target_identity)
     commands.build_substage = "config"
     environment = msvc_build_environment(commands.environment)
     environment.update(MORPHEUS_WINDOWS_UPDATE_ACCEPTANCE_BUILD=nonce, MORPHEUS_PACKAGE_FORMAT="nsis-payload-v2")
@@ -878,12 +897,18 @@ def run_case(commands, case_name, old, new, nonce, signatures):
             require(environment is not None and uninstall_hash is not None)
             cleanup_case(commands,case,old,new,uninstall_hash,environment)
 
-def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline=None):
+class CleanupGuard(Failure):
+    def __init__(self, reason):
+        super().__init__()
+        self.reason = reason
+
+
+def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline=None, compiler=False):
     if deadline is not None:
         require(type(deadline) in (int,float) and 0 < deadline-time.monotonic() <= 6900)
     info=root.lstat(); require((info.st_dev,info.st_ino)==identity)
     def unreadable_subtree(_error):
-        raise Failure() from None  # No filesystem path or exception body is reflected.
+        raise CleanupGuard("walk") from None
     count=0
     junctions=[]
     profile=root/"tools-home/home"
@@ -891,8 +916,13 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
         for name in dirs+files:
             if deadline is not None: require(time.monotonic()<deadline)
             path=Path(directory)/name; info=path.lstat(); count+=1
-            require(count<=300000 and not stat.S_ISLNK(info.st_mode))
+            if count > 300000:
+                raise CleanupGuard("inventory")
+            if stat.S_ISLNK(info.st_mode):
+                raise CleanupGuard("compiler_link" if compiler else "fixture_link")
             if getattr(info,"st_file_attributes",0)&0x400:
+                if compiler:
+                    raise CleanupGuard("compiler_reparse")
                 # Do not descend or delete during the complete preflight. Only
                 # this private runtime-profile mount-point kind can be queued.
                 require(os.name=="nt" and name in dirs and stat.S_ISDIR(info.st_mode)
@@ -928,7 +958,8 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
                     or getattr(error, "winerror", None) != 5):
                 raise error
             require(root.parent == workspace
-                    and re.fullmatch(r"morpheus-windows-updateqa-[0-9a-f]{32}", root.name)
+                    and (root.name == "t" if compiler else
+                         re.fullmatch(r"morpheus-windows-updateqa-[0-9a-f]{32}", root.name))
                     and Path(path).is_absolute() and Path(path) != root
                     and Path(path).is_relative_to(root))
             notice_source.S.windows_security().path(root, directory=True, private=True)
@@ -978,6 +1009,19 @@ def reserve_workspace(nonce):
         try:remove_unused_workspace(workspace,workspace_identity)
         except BaseException:pass  # Retain unexpected private evidence; preserve the original refusal.
         raise
+
+
+def remove_compiler_target(workspace, workspace_identity, target_identity, deadline):
+    require(workspace.parent == Path.home().resolve(strict=True)
+            and re.fullmatch(r"morpheus-native-source-[0-9a-f]{32}", workspace.name))
+    security = notice_source.S.windows_security()
+    security.path(workspace, directory=True, private=True)
+    info = workspace.lstat()
+    require((info.st_dev, info.st_ino) == workspace_identity)
+    target = workspace / "t"
+    security.path(target, directory=True, private=True)
+    remove_owned_root(target, target_identity, workspace, workspace_identity,
+                      deadline=deadline, compiler=True)
 
 
 def remove_owned_workspace(workspace, workspace_identity, root, identity, *, deadline=None):
@@ -1091,6 +1135,8 @@ def execute(args):
                 if scan is True:
                     cleanup_phase = "workspace"
                     try:
+                        if vars(commands).get("target_identity") is not None:
+                            remove_compiler_target(workspace, workspace_identity, commands.target_identity, commands.deadline)
                         remove_owned_workspace(workspace,workspace_identity,root,identity,deadline=commands.deadline); clean=True
                     except BaseException as error:
                         try:

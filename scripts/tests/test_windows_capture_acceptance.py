@@ -603,7 +603,7 @@ class InstalledWindowsUpdateTests(unittest.TestCase):
     def test_windows_build_passes_selected_msvc_linker_and_nonce_to_actual_cargo_command(self):
         class StopAfterCargo(Exception):pass
         with tempfile.TemporaryDirectory() as temporary:
-            root=Path(temporary).resolve();source=root/"old-source";source.mkdir()
+            root=Path(temporary).resolve()/"run";root.mkdir();source=root/"old-source";source.mkdir()
             rustup=root/"rustup"
             cargo=rustup/"toolchains/1.99.0-x86_64-pc-windows-msvc/bin/cargo.exe"
             cargo.parent.mkdir(parents=True);cargo.write_bytes(b"synthetic pinned Cargo")
@@ -633,7 +633,7 @@ class InstalledWindowsUpdateTests(unittest.TestCase):
             self.assertIs(invocation.args[0],job)
             self.assertEqual(invocation.args[1][:7],[cargo,"build","--release","--locked","-p","morpheus-app","--features"])
             self.assertEqual(invocation.args[1][7],"native-calls")
-            self.assertEqual(invocation.args[1][8:],["--target-dir",root/"native-target"])
+            self.assertEqual(invocation.args[1][8:],["--target-dir",root.parent/"t"])
             self.assertEqual(invocation.args[2]["CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"],"protected-link.exe")
             self.assertEqual(invocation.args[2]["PATH"],"protected-msvc-first")
             self.assertEqual(invocation.args[2]["MORPHEUS_WINDOWS_UPDATE_ACCEPTANCE_BUILD"],"a"*32)
@@ -743,6 +743,26 @@ class InstalledWindowsUpdateTests(unittest.TestCase):
                         item=tarfile.TarInfo(name);item.mode=0o644;item.size=1;tar.addfile(item,io.BytesIO(b"x"))
                     with self.assertRaises(ValueError):update.export_source(commands,parent,data.getvalue(),"0.1.0-updateqa.1","new")
                     self.assertFalse((root/"new-source").exists())
+
+    def test_compiler_tree_cleanup_requires_both_original_identities(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent=Path(temporary).resolve()
+            security=self._workspace_security_fixture(parent,[])
+            workspace=security.create_root(parent)
+            target=security.private_directory(workspace/"t")
+            retained=workspace/"case"
+            retained.write_bytes(b"fixture")
+            outer=(workspace.stat().st_dev,workspace.stat().st_ino)
+            inner=(target.stat().st_dev,target.stat().st_ino)
+            with patch.object(Path,"home",return_value=parent), \
+                    patch.object(update.notice_source.S,"windows_security",return_value=security):
+                for first,second in ((outer,(-1,-1)),((-1,-1),inner)):
+                    with self.assertRaises(update.Failure):
+                        update.remove_compiler_target(workspace,first,second,update.time.monotonic()+30)
+                    self.assertTrue(target.exists())
+                update.remove_compiler_target(workspace,outer,inner,update.time.monotonic()+30)
+                self.assertFalse(target.exists())
+                self.assertEqual(retained.read_bytes(),b"fixture")
 
     def test_update_owned_readonly_cleanup_wires_outer_authority_and_refuses_foreign_or_changed_inner_root(self):
         real_rmtree=update.shutil.rmtree
@@ -1515,9 +1535,9 @@ class InstalledWindowsUpdateTests(unittest.TestCase):
                     patch.object(commands,"wait",return_value=0) as waited, \
                     patch.object(commands,"empty",side_effect=AssertionError("compiler helpers need owned release")), \
                     patch.object(update.time,"sleep"),patch.object(Path,"read_bytes",read_after_closed):
-                self.assertEqual(commands.compile_app(cargo,exported,root/"native-target",{}),b"fixed compiler result")
+                self.assertEqual(commands.compile_app(cargo,exported,root.parent/"t",{}),b"fixed compiler result")
             waited.assert_called_once_with(owned,20,3600)
-            self.assertEqual(start.call_args.args[1],[cargo,"build","--release","--locked","-p","morpheus-app","--features","native-calls","--target-dir",root/"native-target"])
+            self.assertEqual(start.call_args.args[1],[cargo,"build","--release","--locked","-p","morpheus-app","--features","native-calls","--target-dir",root.parent/"t"])
             self.assertEqual(owned.active.call_count,2)
             for outcome in ("timeout","nonzero","close","oversized"):
                 with self.subTest(outcome=outcome):
@@ -1534,15 +1554,15 @@ class InstalledWindowsUpdateTests(unittest.TestCase):
                             patch.object(commands,"wait",side_effect=update.Failure() if outcome=="timeout" else None,return_value=101 if outcome=="nonzero" else 0), \
                             patch.object(Path,"read_bytes") as read_result, \
                             self.assertRaises((update.Failure,RuntimeError)):
-                        commands.compile_app(cargo,exported,root/"native-target",{})
+                        commands.compile_app(cargo,exported,root.parent/"t",{})
                     failed.close.assert_called_once();read_result.assert_not_called()
                     self.assertEqual(commands.cleanup_failed,outcome=="close")
             alias=root/"cargo.exe";alias.write_bytes(b"not the selected compiler")
             with patch.object(update.capture,"WindowsJob") as created,self.assertRaises(update.Failure):
-                commands.compile_app(alias,exported,root/"native-target",{})
+                commands.compile_app(alias,exported,root.parent/"t",{})
             created.assert_not_called()
-            for source,target in ((root/"foreign-source",root/"native-target"),
-                                  (root.parent/"old-source",root/"native-target"),
+            for source,target in ((root/"foreign-source",root.parent/"t"),
+                                  (root.parent/"old-source",root.parent/"t"),
                                   (exported,root/"foreign-target")):
                 with self.subTest(source_scope=source.name,target_scope=target.name), \
                         patch.object(update.capture,"WindowsJob") as created,self.assertRaises(update.Failure):
