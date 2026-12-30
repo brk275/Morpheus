@@ -670,6 +670,12 @@ Earlier private QA generated a DEB without a `Maintainer` control field. Actual 
 
 [`packaging/macos/Info.plist`](../packaging/macos/Info.plist) supplies purpose strings for microphone, camera, and screen capture. Cargo Packager merges these entries with its generated app metadata. [`packaging/macos/entitlements.plist`](../packaging/macos/entitlements.plist) grants audio input and camera access when a hardened-runtime app is signed. Screen recording also requires the user's macOS permission.
 
+Ordinary hosted DMG validation applies an ad hoc resource seal before creating
+the disk image. The installed copy must pass strict code verification and match
+the packaged app tree before launch. This local seal uses no certificate or
+timestamp service. The installer and update archive remain unsigned for
+distribution.
+
 For a release candidate, sign with a Developer ID Application identity, notarize, then inspect the actual bundle:
 
 ```sh
@@ -763,6 +769,10 @@ It exports the exact reviewed tree twice, allowing only the existing app manifes
 and lockfile version substitutions (`-updateqa.1` and `-updateqa.2`). Each version
 uses one unchanged native-calls release build through pinned Cargo Packager 0.11.8
 and the normal Mac package configuration and bounded unsigned payload producer.
+Both app bundles receive the same ad hoc resource seal as the ordinary DMG
+before archiving. The driver verifies each installed copy before starting the
+transaction, the retained previous bundle after a successful upgrade, and the
+final app after every upgrade, rejection or recovery case.
 The two builds share a fresh build-time nonce and an instrumented persistence
 cohort that cannot match shipping binaries or another run. In-memory package
 version/output/binary-directory overrides do not alter shipping configuration.

@@ -168,6 +168,16 @@ def native_package(config, args):
                     import macos_package_tools
                 # The separate installed-update driver invokes Packager directly
                 # under its own HOME. App-only packaging needs no DMG helper.
+                if (prepared.get("out-dir") != "dist"
+                        or prepared.get("macos") != {"info-plist-path": "packaging/macos/Info.plist",
+                                                     "entitlements": "packaging/macos/entitlements.plist"}
+                        or any(key in prepared for key in ("beforeEachPackageCommand",
+                                                           "before-each-package-command",
+                                                           "before_each_package_command"))):
+                    raise ValueError("Unexpected ordinary Mac packaging configuration")
+                # Packager 0.11.8 runs app before dmg. Seal the finished app
+                # before either the disk image or the update archive copies it.
+                prepared["before-each-package-command"] = "python3 -I -B scripts/macos_package_tools.py"
                 tools = macos_package_tools.ordinary_tools()
             with tools:
                 subprocess.run(["cargo", "packager", "--release", "--config", json.dumps(prepared), "--formats", formats],

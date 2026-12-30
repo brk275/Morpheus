@@ -286,3 +286,47 @@ def ordinary_tools(environment=None):
         except Exception:
             raise ValueError(INVALID) from None
         print('{"check":"macos_packager_tool_postverify","passed":true}', flush=True)
+
+
+def verify_seal(bundle):
+    """Local integrity only. This does not establish a publisher identity."""
+    regular(bundle / "Contents/_CodeSignature/CodeResources", 2 * 1024 * 1024)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(bundle)],
+                   check=True, capture_output=True, timeout=60)
+
+
+def seal_for_dmg(environment):
+    hosted_guard(environment)
+    require(environment.get("CARGO_PACKAGER_FORMATS") == "app,dmg")
+    kind = environment.get("CARGO_PACKAGER_FORMAT")
+    require(kind in {"app", "dmg"})
+    if kind == "app":
+        return
+    seal_preview(ROOT / "dist" / "Morpheus.app")
+
+
+def seal_preview(bundle):
+    """Called only after admission by the ordinary or installed update driver."""
+    if __package__:
+        from . import prepare_macos_update as payload
+    else:
+        import prepare_macos_update as payload
+    require(bundle.name == payload.ROOT_NAME)
+    directory(bundle)
+    # Reject linked, foreign, extra or already signed content before mutation.
+    snapshot = payload._snapshot(bundle)
+    resources = {*payload.RESOURCES, "icon.icns", "THIRD-PARTY-NOTICES.json", "THIRD-PARTY-NOTICES.txt"}
+    expected = dict.fromkeys(("Contents", "Contents/MacOS", "Contents/Resources"), "directory")
+    expected.update(dict.fromkeys((payload.EXECUTABLE, "Contents/Info.plist"), "file"))
+    expected.update({"Contents/Resources/" + name: "file" for name in resources})
+    require({item["path"]: item["kind"] for item in snapshot["records"]} == expected)
+    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", str(bundle)],
+                   check=True, capture_output=True, timeout=60)
+    verify_seal(bundle)
+
+
+if __name__ == "__main__":
+    require(sys.flags.isolated and len(sys.argv) == 1)
+    sys.path.insert(0, str(ROOT / "scripts"))
+    seal_for_dmg(os.environ)
+
