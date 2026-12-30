@@ -91,16 +91,27 @@ fn guard() -> Result<(), UpdateError> {
             && event_false(event.pointer("/inputs/source_bundle")),
     )
 }
+// Only this compile-time actor reports a closed phase as its exit code.
+// No path, event data, credential, command line or error text is emitted.
+static STEP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(40);
+
+fn step(value: u8) {
+    STEP.store(value, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Plan {
     fn load() -> Result<Self, UpdateError> {
         // No installed path, registry key or child process is touched before
         // owner/standard-host, immutable-plan, nonce and private-root admission.
+        step(40);
         guard()?;
+        step(41);
         let path =
             PathBuf::from(std::env::var_os(PLAN_ENV).ok_or(UpdateError::InvalidConfiguration)?);
         let expected =
             std::env::var(PLAN_HASH_ENV).map_err(|_| UpdateError::InvalidConfiguration)?;
         require(valid_hash(&expected) && path.file_name().is_some_and(|v| v == "plan.json"))?;
+        step(42);
         let temp = native::Directory::open(Path::new(
             &std::env::var_os("RUNNER_TEMP").ok_or(UpdateError::InvalidConfiguration)?,
         ))?;
@@ -109,10 +120,14 @@ impl Plan {
         let case_root =
             native::Directory::open(path.parent().ok_or(UpdateError::InvalidConfiguration)?)?;
         require(case_root.path.parent() == Some(run.path.as_path()))?;
+        step(43);
         let bytes = native::read(&path, 16 * 1024)?;
         require(hash(&bytes) == expected)?;
         let plan: Self =
             serde_json::from_slice(&bytes).map_err(|_| UpdateError::InvalidConfiguration)?;
+        step(44);
+        let directory = run.path.join("new-package");
+        let payload = directory.join("Morpheus.windows-payload-v2.bin");
         require(
             plan.schema == 1
                 && plan.nonce == NONCE
@@ -120,7 +135,7 @@ impl Plan {
                 && case_root.path.file_name().and_then(|v| v.to_str()) == Some(plan.case.as_str())
                 && plan.root == case_root.path
                 && plan.install == case_root.path.join("installed")
-                && plan.payload == run.path.join("new-package/Morpheus.windows-payload-v2.bin")
+                && plan.payload == payload
                 && plan.old.valid()
                 && plan.new.compatible(&plan.old)
                 && cargo_packager_updater::semver::Version::parse(&plan.new.version)
@@ -134,6 +149,7 @@ impl Plan {
                     .iter()
                     .all(|s| !s.is_empty() && s.len() <= 4096),
         )?;
+        step(45);
         native::Directory::open(&plan.install)?;
         let identity = embedded_identity()?;
         require(identity == plan.old || identity == plan.new)?;
@@ -147,6 +163,7 @@ impl Plan {
                     plan.new_executable_sha256.clone()
                 },
         )?;
+        step(46);
         Ok(plan)
     }
     fn installed_executable(&self) -> Result<(), UpdateError> {
@@ -211,8 +228,11 @@ fn session() -> Result<WindowsSession, UpdateError> {
 fn stage(plan: &Plan) -> Result<(), UpdateError> {
     plan.installed_executable()?;
     require(embedded_identity()? == plan.old)?;
+    step(47);
     let mut session = session()?;
+    step(48);
     let bytes = plan.payload()?;
+    step(49);
     let activity = UpdateActivity::default();
     match plan.case.as_str() {
         "invalid-signature" => require(matches!(
@@ -351,6 +371,14 @@ pub(super) fn after_marker_replace(journal: &Journal) -> Result<(), UpdateError>
     Err(UpdateError::RestartFailed)
 }
 pub(crate) fn dispatch() -> Result<(), UpdateError> {
+    if dispatch_inner().is_err() {
+        // Return only after dropping the transaction and retained handles.
+        std::process::exit(i32::from(STEP.load(std::sync::atomic::Ordering::Relaxed)));
+    }
+    Ok(())
+}
+
+fn dispatch_inner() -> Result<(), UpdateError> {
     let plan = Plan::load()?;
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     match args.first().and_then(|a| a.to_str()) {

@@ -217,6 +217,7 @@ class Commands:
         self.logs = root / "logs"; self.logs.mkdir()
         self.sequence = 0
         self.target_identity = None
+        self.actor_step = None
         self.build_substage = "unavailable"
         self.failed_command = None
         # Closed observations only; never retain command text or private output.
@@ -388,6 +389,8 @@ _BUILD_SUBSTAGES = frozenset(("unavailable", "source_export", "notices_prepare",
 
 
 
+_ACTOR_STEPS = dict(enumerate(("host", "plan_input", "directories", "plan_read", "plan_contract",
+                               "identity", "dispatch", "session", "payload", "transaction"), 40))
 _CLEANUP_GUARDS = {"walk", "inventory", "compiler_link", "fixture_link", "compiler_reparse"}
 
 
@@ -413,6 +416,9 @@ def gate_failure_diagnostic(commands, stage, cleanup_phase, scanned, cleaned, cl
     """Own fixed observations only; not a log scan or transaction verdict."""
     if scanned is True and cleaned is True:
         return None
+    actor = getattr(commands, "actor_step", None)
+    if type(actor) is not str or actor not in _ACTOR_STEPS.values() or not scanned or stage not in CASES:
+        actor = None
     command = getattr(commands, "command_phase", None)
     close = getattr(commands, "close_state", None)
     scan = getattr(commands, "scan_phase", None)
@@ -443,7 +449,7 @@ def gate_failure_diagnostic(commands, stage, cleanup_phase, scanned, cleaned, cl
             or type(getattr(commands, "cleanup_failed", None)) is not bool):
         return None
     return {"schema": 1, "check": "windows_update_gate_diagnostic", "stage": stage,
-            "command_phase": command, "job_close": close, "job_close_refusal": None if refusal is None else dict(refusal),
+            "actor_step": actor, "command_phase": command, "job_close": close, "job_close_refusal": None if refusal is None else dict(refusal),
             "scan_phase": scan,
             "scan_counts": dict(counts), "cleanup_phase": cleanup_phase,
             "cleanup_refusal": None if cleanup_refusal is None else dict(cleanup_refusal),
@@ -860,7 +866,9 @@ def run_case(commands, case_name, old, new, nonce, signatures):
         job=capture.WindowsJob()
         try:
             handle,_=commands.start(job,[install/"morpheus-app.exe","--morpheus-windows-qa-stage"],environment,cwd=case)
-            require(commands.wait(job,handle,30)==0)
+            status = commands.wait(job,handle,30)
+            commands.actor_step = _ACTOR_STEPS.get(status)
+            require(status == 0)
             handoff = case_name in {"failed-trial","interrupted-marker","upgrade"}
             fact(case,"stage.json","handed-off" if handoff else "unchanged",old["identity"],nonce)
             if case_name=="interrupted-marker":
