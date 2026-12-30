@@ -4796,6 +4796,19 @@ async fn assert_switch_readiness(
         }])));
         assert!(!request.current(ui, 0));
     }
+    let row = |index, id: &str| crate::AccountOption {
+        index,
+        local_id: id.into(),
+        ..Default::default()
+    };
+    ui.set_account_options(ModelRc::new(VecModel::from(vec![
+        row(0, "first"),
+        row(0, "duplicate"),
+        row(1, ""),
+    ])));
+    assert!(crate::switch_target(ui, 0).is_none());
+    assert!(crate::switch_target(ui, 1).is_none());
+    assert!(crate::switch_target(ui, 2).is_none());
     ui.invoke_remove_saved_account("presentation-only".into());
     settle(ui).await;
     assert!(!ui.get_access_open());
@@ -7570,6 +7583,71 @@ async fn exercise_account_ui(
         assert!(!ui.get_leave_call_dialog());
         assert_eq!(dismissed.get(), before + 1);
     }
+
+    // A warning arriving between Tab and Enter cannot repurpose the
+    // already focused button. A busy operation owns its completion first.
+    let previous_error = ui.get_session_error();
+    for busy in [false, true] {
+        let before = dismissed.get();
+        ui.set_session_error("".into());
+        ui.set_native_leave_unconfirmed(false);
+        ui.set_pending_account_index(-3);
+        ui.set_leave_call_dialog(true);
+        settle(&ui).await;
+        key(&ui, Key::Tab);
+        ui.set_leave_call_busy(busy);
+        ui.invoke_invalidate_leave_dialog();
+        ui.set_native_leave_unconfirmed(true);
+        if busy {
+            assert!(ui.get_leave_call_dialog());
+            assert_eq!(ui.get_pending_account_index(), -3);
+            assert_eq!(dismissed.get(), before);
+            assert!(ui.get_session_error().is_empty());
+            key(&ui, Key::Return);
+            ui.set_leave_call_busy(false);
+            ui.invoke_invalidate_leave_dialog();
+        }
+        assert!(!ui.get_leave_call_dialog());
+        assert_eq!(ui.get_pending_account_index(), -1);
+        assert_eq!(dismissed.get(), before + 1);
+        assert!(ui.get_session_error().as_str().contains("Call status changed"));
+        ui.invoke_invalidate_leave_dialog();
+        assert_eq!(dismissed.get(), before + 1);
+        key(&ui, Key::Return);
+        assert_eq!(confirmations.get(), 0);
+        ui.set_account_menu_open(false);
+        settle(&ui).await;
+    }
+    ui.set_session_error(previous_error);
+
+    // The review-only path must start on Cancel and announce a distinct
+    // acknowledgement. Continuing an account action has a different label.
+    ui.set_native_leave_unconfirmed(true);
+    for (action, label) in [
+        (-4, "Acknowledge incomplete call cleanup"),
+        (-3, "Acknowledge incomplete call cleanup and log out"),
+        (-2, "Acknowledge incomplete call cleanup and add an account"),
+    ] {
+        let before = confirmations.get();
+        ui.set_pending_account_index(action);
+        ui.set_leave_call_dialog(true);
+        settle(&ui).await;
+        assert_eq!(button_bounds(&ui, label).len(), 1);
+        key(&ui, Key::Return);
+        assert!(!ui.get_leave_call_dialog());
+        assert_eq!(confirmations.get(), before);
+        settle(&ui).await;
+        ui.set_pending_account_index(action);
+        ui.set_leave_call_dialog(true);
+        settle(&ui).await;
+        key(&ui, Key::Tab);
+        key(&ui, Key::Return);
+        assert_eq!(confirmations.get(), before + 1);
+        key(&ui, Key::Escape);
+        assert!(!ui.get_leave_call_dialog());
+        settle(&ui).await;
+    }
+    ui.set_native_leave_unconfirmed(false);
 
     // Direct removal uses the saved row's identity in the confirmation. Tab
     // wraps between its two actions; Enter on Cancel never submits deletion.

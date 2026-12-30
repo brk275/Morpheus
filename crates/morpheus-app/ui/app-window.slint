@@ -5699,6 +5699,17 @@ export component AppWindow inherits Window {
     };
     in-out property <bool> leave-call-dialog: false;
     in-out property <bool> leave-call-busy: false;
+    public function invalidate-leave-dialog() {
+        // Busy confirmations have their own completion handler. A transition
+        // to Ending or Idle is expected during an ordinary successful leave.
+        if root.leave-call-dialog && !root.leave-call-busy {
+            root.cancel-pending-log-out();
+            root.leave-call-dialog = false;
+            root.pending-account-index = -1;
+            root.session-error = "Call status changed. Review the call and try again.";
+            account-trigger.focus();
+        }
+    }
     in-out property <int> pending-account-index: -1;
     in-out property <[MentionItem]> composer-mentions;
     in-out property <int> composer-mention-index: 0;
@@ -11731,8 +11742,9 @@ export component AppWindow inherits Window {
                                 width: 110px; height: 43px; border-radius: StyleTokens.control-radius >= 0px ? StyleTokens.control-radius : StyleTokens.radius * 0.9; background: root.live-session && !root.native-call-enabled ? root.hover : root.call-connected ? (StyleTokens.roles.destructive.present ? StyleTokens.roles.destructive.color : #d65163) : root.accent;
                                 focus-color: root.live-session && !root.native-call-enabled ? root.muted : root.call-connected ? (StyleTokens.roles.destructive-ink.present ? StyleTokens.roles.destructive-ink.color : #10131b) : root.accent-ink;
                                 label: root.live-session ? (root.native-leave-unconfirmed ? "Review incomplete call cleanup" : (root.call-connected ? "Leave native call" : "Join native call")) : (root.call-connected ? "End call preview" : "Start call preview");
-                                enabled: !root.live-session || root.native-call-enabled;
+                                enabled: !root.leave-call-dialog && !root.leave-call-busy && (!root.live-session || root.native-call-enabled);
                                 activated => {
+                                    if root.leave-call-dialog || root.leave-call-busy { return; }
                                     if root.live-session {
                                         if root.native-call-enabled {
                                             if root.native-leave-unconfirmed { CallBar.withdraw(); MatrixLink.withdraw(); UnreadNavigation.withdraw-jump(); IdentityWarnings.withdraw(); ThreadBrowser.withdraw(); root.pending-account-index = -4; root.leave-call-dialog = true; }
@@ -13333,7 +13345,7 @@ export component AppWindow inherits Window {
                     }
                     cancelled => { root.account-menu-open = false; account-trigger.focus(); }
                     activated => {
-                        if root.call-connected {
+                        if root.call-connected && !root.live-session {
                             CallBar.withdraw();
                             MatrixLink.withdraw(); UnreadNavigation.withdraw-jump();
                             IdentityWarnings.withdraw(); ThreadBrowser.withdraw();
@@ -15133,8 +15145,8 @@ export component AppWindow inherits Window {
         background: StyleTokens.roles.scrim.present ? StyleTokens.roles.scrim.color : #000000aa;
         TouchArea { width: parent.width; height: parent.height; }
         Rectangle {
-            x: (parent.width - 392px) / 2;
-            y: (parent.height - 250px) / 2;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
             width: 440px;
             height: 250px;
             background: root.elevated;
@@ -15147,7 +15159,10 @@ export component AppWindow inherits Window {
                 padding: 22px;
                 spacing: 13px;
                 Text { text: root.leave-call-busy ? (root.native-leave-unconfirmed ? "Checking call cleanup…" : "Leaving call…") : root.native-leave-unconfirmed ? "Call cleanup incomplete" : root.live-session ? "Leave call?" : "Leave call preview?"; color: root.ink; font-size: 19px * root.text-scale; font-weight: 750; }
-                Text { text: root.native-leave-unconfirmed ? "Account changes remain blocked while native capture is stopping. Once it ends, you can acknowledge an uncertain server leave; the app cannot retry that leave." : root.pending-account-index == -2 ? "Leave the current call before adding another account." : root.pending-account-index == -3 ? "Leave the current call before logging out." : "Leave the current call before switching accounts."; color: root.muted; font-size: 12px * root.text-scale; wrap: word-wrap; }
+                Text { text: root.native-leave-unconfirmed
+                    ? "The server may still show you in the call. Morpheus cannot retry leaving. Once local media stops, "
+                      + (root.pending-account-index == -3 ? "acknowledge this to log out." : root.pending-account-index == -2 ? "acknowledge this to add an account." : "you can acknowledge this warning.")
+                    : root.pending-account-index == -2 ? "Leave the current call before adding another account." : root.pending-account-index == -3 ? "Leave the current call before logging out." : "Leave the current call before switching accounts."; color: root.muted; font-size: 12px * root.text-scale; wrap: word-wrap; }
                 Rectangle { vertical-stretch: 1; background: transparent; }
                 HorizontalLayout {
                     spacing: 9px;
@@ -15155,7 +15170,7 @@ export component AppWindow inherits Window {
                     cancel-leave := ActionRect {
                         width: 104px; height: 36px; border-radius: StyleTokens.control-radius >= 0px ? StyleTokens.control-radius : StyleTokens.radius * 0.8; background: root.panel;
                         focus-color: root.accent;
-                        label: "Cancel account switch";
+                        label: root.pending-account-index == -4 ? "Cancel cleanup review" : "Cancel account change";
                         enabled: !root.leave-call-busy;
                         trap-tab: true;
                         cancel-on-escape: true;
@@ -15168,7 +15183,7 @@ export component AppWindow inherits Window {
                     confirm-leave := ActionRect {
                         width: 182px; height: 36px; border-radius: StyleTokens.control-radius >= 0px ? StyleTokens.control-radius : StyleTokens.radius * 0.8; background: root.accent;
                         focus-color: root.accent-ink;
-                        label: root.native-leave-unconfirmed ? (root.pending-account-index == -4 ? "Acknowledge incomplete call cleanup" : "Continue account action after call cleanup") : root.pending-account-index == -2 ? "Leave call and add account" : root.pending-account-index == -3 ? "Leave call and log out" : "Leave call and switch account";
+                        label: root.native-leave-unconfirmed ? (root.pending-account-index == -3 ? "Acknowledge incomplete call cleanup and log out" : root.pending-account-index == -2 ? "Acknowledge incomplete call cleanup and add an account" : "Acknowledge incomplete call cleanup") : root.pending-account-index == -2 ? "Leave call and add account" : root.pending-account-index == -3 ? "Leave call and log out" : "Leave call and switch account";
                         enabled: !root.leave-call-busy;
                         trap-tab: true;
                         cancel-on-escape: true;
@@ -15176,7 +15191,7 @@ export component AppWindow inherits Window {
                         previous-focus => { cancel-leave.focus(); }
                         cancelled => { root.cancel-pending-log-out(); root.leave-call-dialog = false; root.pending-account-index = -1; account-trigger.focus(); }
                         activated => { root.confirm-leave-call(root.pending-account-index); }
-                        Text { text: root.leave-call-busy ? "Checking…" : root.native-leave-unconfirmed ? "Continue if safe" : "Leave call"; color: root.accent-ink; font-size: 12px * root.text-scale; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                        Text { text: root.leave-call-busy ? "Checking…" : root.native-leave-unconfirmed ? (root.pending-account-index == -3 ? "Log out" : root.pending-account-index == -2 ? "Add account" : "Acknowledge") : "Leave call"; color: root.accent-ink; font-size: 12px * root.text-scale; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
             }

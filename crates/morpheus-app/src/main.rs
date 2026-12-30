@@ -1646,8 +1646,23 @@ fn apply_capture_status(ui: &AppWindow, status: LocalVideoStatus) {
 }
 
 #[cfg(feature = "native-calls")]
-fn ask_to_leave_call(ui: &slint::Weak<AppWindow>, calls: &CallController, action: i32) -> bool {
-    let status = calls.status();
+type ShownLeave = Arc<Mutex<tokio::sync::watch::Receiver<CallStatus>>>;
+
+#[cfg(feature = "native-calls")]
+fn shown_call_status(shown: &ShownLeave) -> Option<CallStatus> {
+    // Only the UI status observer advances the displayed revision. Opening
+    // or cancelling a dialog must never make an unseen replacement current.
+    let revision = shown.lock().unwrap_or_else(|error| error.into_inner());
+    let status = revision.borrow().clone();
+    (!revision.has_changed().unwrap_or(true)).then_some(status)
+}
+
+#[cfg(feature = "native-calls")]
+fn ask_to_leave_call(ui: &slint::Weak<AppWindow>, shown: &ShownLeave, action: i32) -> bool {
+    let Some(status) = shown_call_status(shown) else {
+        show_error(ui, "The call is changing. Try again in a moment.".into());
+        return true;
+    };
     if !status.blocks_account_switch() {
         return false;
     }
@@ -1683,10 +1698,13 @@ impl PendingSwitch {
 }
 
 fn switch_target(ui: &AppWindow, index: i32) -> Option<String> {
-    ui.get_account_options()
-        .iter()
-        .find(|row| row.index == index && index >= 0 && !row.local_id.is_empty())
-        .map(|row| row.local_id.to_string())
+    if index < 0 {
+        return None;
+    }
+    let options = ui.get_account_options();
+    let mut rows = options.iter().filter(|row| row.index == index);
+    let id = rows.next()?.local_id.to_string();
+    (!id.is_empty() && rows.next().is_none()).then_some(id)
 }
 
 fn dismiss_account_action(ui: &AppWindow) {
@@ -2097,7 +2115,10 @@ fn run_application(
     #[cfg(feature = "native-calls")]
     let applied_capture_token = Arc::new(AtomicU64::new(0));
     #[cfg(feature = "native-calls")]
+    let shown_leave: ShownLeave = Arc::new(Mutex::new(calls.subscribe_status()));
+    #[cfg(feature = "native-calls")]
     {
+        let shown_leave = shown_leave.clone();
         let calls = calls.clone();
         let weak = ui.as_weak();
         runtime.spawn(async move {
@@ -2113,8 +2134,10 @@ fn run_application(
                 // call slot's lock, for the persistent call bar.
                 let observed = calls.observe(&current).await;
                 let calls_for_ui = calls.clone();
+                let revision = status.clone();
+                let shown = shown_leave.clone();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
-                    if calls_for_ui.status() != current {
+                    if revision.has_changed().unwrap_or(true) || calls_for_ui.status() != current {
                         return;
                     }
                     let room_display = call_room_display(
@@ -2124,6 +2147,18 @@ fn run_application(
                         ui.get_active_room_id().as_str(),
                         ui.get_active_room_name().as_str(),
                     );
+                    // Never retarget an already focused Leave button to a new
+                    // call or an acknowledgement. A queued duplicate of the
+                    // displayed revision must leave the dialog alone.
+                    let changed = {
+                        let mut prior = shown.lock().unwrap_or_else(|error| error.into_inner());
+                        let changed = prior.has_changed().unwrap_or(true);
+                        *prior = revision;
+                        changed
+                    };
+                    if changed && ui.get_live_session() {
+                        ui.invoke_invalidate_leave_dialog();
+                    }
                     ui.set_call_connected(connected);
                     ui.set_native_call_joined(joined);
                     ui.set_native_leave_unconfirmed(leave_unconfirmed);
@@ -2959,11 +2994,13 @@ fn run_application(
         let weak = ui.as_weak();
         let calls = calls.clone();
         let handle = runtime.handle().clone();
+        let shown = shown_leave.clone();
         ui.on_end_native_call(move || {
             let calls = calls.clone();
             let weak = weak.clone();
+            let revision = shown.lock().unwrap_or_else(|e| e.into_inner()).clone();
             handle.spawn(async move {
-                if let Err(error) = calls.end_call().await {
+                if let Err(error) = calls.confirm_dialog_leave(revision, false).await {
                     show_error(&weak, error.to_string());
                 }
             });
@@ -2974,6 +3011,8 @@ fn run_application(
     let switch_state = state.clone();
     let switch_live = live.clone();
     let switch_access = account_access.clone();
+    #[cfg(feature = "native-calls")]
+    let switch_shown = shown_leave.clone();
     #[cfg(feature = "native-calls")]
     let switch_calls = calls.clone();
     #[cfg(feature = "native-calls")]
@@ -2992,7 +3031,10 @@ fn run_application(
                 return;
             };
             #[cfg(feature = "native-calls")]
-            let status = switch_calls.status();
+            let Some(status) = shown_call_status(&switch_shown) else {
+                ui.set_session_error("The call is changing. Try again in a moment.".into());
+                return;
+            };
             #[cfg(feature = "native-calls")]
             if status.blocks_account_switch() {
                 if target == ui.get_active_account_local_id().as_str() {
@@ -3020,7 +3062,8 @@ fn run_application(
                     call,
                     admit,
                 };
-                if !request.current(&ui, index) {
+                if !request.current(&ui, index) || shown_call_status(&switch_shown).is_none() {
+                    ui.set_session_error("Call status changed. Review the call and try again.".into());
                     return;
                 }
                 *switch_pending.borrow_mut() = Some(request);
@@ -3035,7 +3078,12 @@ fn run_application(
             if security::block_account_change(&ui, &switch_live.security_gate) {
                 return;
             }
-            Some(target)
+            let visible = ui.get_active_account_local_id();
+            let Some(source) = switch_live.manager.account_selection(visible.as_str()) else {
+                ui.set_session_error("Accounts changed. Choose again.".into());
+                return;
+            };
+            Some((target, source))
         } else {
             None
         };
@@ -3048,8 +3096,8 @@ fn run_application(
         matrix_links::clear(&ui);
         thread_browser::withdraw(&ui);
         withdraw_call_bar(&ui);
-        if let Some(target) = target {
-            switch_access.request(target);
+        if let Some((target, source)) = target {
+            switch_access.request_from(target, Some(source));
         } else if let Ok(index) = usize::try_from(index) {
             let mut state = switch_state.borrow_mut();
             switch_account(&mut state, index);
@@ -4289,9 +4337,12 @@ fn run_application(
     let weak = ui.as_weak();
     let add_security_gate = live.security_gate.clone();
     #[cfg(feature = "native-calls")]
-    let add_calls = calls.clone();
+    let add_shown = shown_leave.clone();
     ui.on_add_account(move || {
-        if weak.upgrade().is_some_and(|ui| room_leave::is_open(&ui)) {
+        if weak
+            .upgrade()
+            .is_none_or(|ui| ui.get_leave_call_dialog() || room_leave::is_open(&ui))
+        {
             return;
         }
         if let Some(ui) = weak.upgrade() {
@@ -4303,7 +4354,7 @@ fn run_application(
             return;
         }
         #[cfg(feature = "native-calls")]
-        if ask_to_leave_call(&weak, &add_calls, -2) {
+        if ask_to_leave_call(&weak, &add_shown, -2) {
             return;
         }
         if let Some(ui) = weak.upgrade() {
@@ -4707,13 +4758,16 @@ fn run_application(
     let logout_pending = pending_logout.clone();
     let logout_perform = perform_logout.clone();
     #[cfg(feature = "native-calls")]
-    let logout_calls = calls.clone();
+    let logout_shown = shown_leave.clone();
     ui.on_log_out(move || {
-        // A fresh click supersedes any dismissed/old confirmation.
-        logout_pending.borrow_mut().take();
         let Some(window) = weak.upgrade() else {
             return;
         };
+        if window.get_leave_call_dialog() {
+            return;
+        }
+        // A fresh click supersedes any dismissed/old confirmation.
+        logout_pending.borrow_mut().take();
         window.invoke_cancel_room_settings();
         window.invoke_close_image_preview();
         window.invoke_stop_attachment_audio();
@@ -4742,8 +4796,10 @@ fn run_application(
             return;
         };
         #[cfg(feature = "native-calls")]
-        if ask_to_leave_call(&weak, &logout_calls, -3) {
-            *logout_pending.borrow_mut() = Some(selection);
+        if ask_to_leave_call(&weak, &logout_shown, -3) {
+            if window.get_leave_call_dialog() && window.get_pending_account_index() == -3 {
+                *logout_pending.borrow_mut() = Some(selection);
+            }
             return;
         }
         logout_perform(selection);
@@ -4809,7 +4865,10 @@ fn run_application(
                 confirm_handle.spawn(async move {
                     let result = calls.end_call_for(&request.call, &*request.admit).await;
                     let _ = weak.upgrade_in_event_loop(move |ui| {
-                        if !ui.get_leave_call_busy() || ui.get_pending_account_index() != action {
+                        if !ui.get_leave_call_dialog()
+                            || !ui.get_leave_call_busy()
+                            || ui.get_pending_account_index() != action
+                        {
                             return;
                         }
                         dismiss_account_action(&ui);
@@ -4834,19 +4893,43 @@ fn run_application(
         #[cfg(feature = "native-calls")]
         {
             let calls = confirm_calls.clone();
+            let shown = shown_leave
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let acknowledged = ui.get_native_leave_unconfirmed();
+            if !matches!(action, -2 | -3) && !(action == -4 && acknowledged) {
+                ui.set_leave_call_busy(false);
+                ui.invoke_invalidate_leave_dialog();
+                return;
+            }
             let weak = weak.clone();
             confirm_handle.spawn(async move {
-                let result = if matches!(calls.status(), CallStatus::CleanupFailed { .. }) {
-                    calls.abandon_failed_leave().await
-                } else {
-                    calls.end_call().await
-                }
-                .map_err(|error| error.to_string());
-                let _ = weak.upgrade_in_event_loop(move |ui| match result {
-                    Ok(()) => continue_account_action(&ui, action),
-                    Err(error) => {
-                        ui.set_leave_call_busy(false);
-                        ui.set_session_error(error.into());
+                let result = calls
+                    .confirm_dialog_leave(shown, acknowledged)
+                    .await
+                    .map_err(|error| match error {
+                        CallControllerError::StaleCall => {
+                            "Call status changed. Review the call and try again.".to_owned()
+                        }
+                        other => other.to_string(),
+                    });
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if !ui.get_leave_call_dialog()
+                        || !ui.get_leave_call_busy()
+                        || ui.get_pending_account_index() != action
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(()) => continue_account_action(&ui, action),
+                        Err(error) => {
+                            ui.set_leave_call_busy(false);
+                            // A status change while busy may have repurposed
+                            // the disabled control. Never rearm it in place.
+                            ui.invoke_invalidate_leave_dialog();
+                            ui.set_session_error(error.into());
+                        }
                     }
                 });
             });

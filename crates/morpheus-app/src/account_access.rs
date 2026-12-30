@@ -243,6 +243,14 @@ impl AccountAccessUi {
     }
 
     pub(crate) fn request(self: &Arc<Self>, id: String) {
+        self.request_from(id, None);
+    }
+
+    pub(crate) fn request_from(
+        self: &Arc<Self>,
+        id: String,
+        source: Option<morpheus_matrix::AccountSelection>,
+    ) {
         if self.busy.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -261,6 +269,10 @@ impl AccountAccessUi {
             // presentation; initialized before either operation guard below.
             let _completion = completion;
             let _transition = access.live.account_transition.lock().await;
+            if source.as_ref().is_some_and(|s| !s.is_current()) {
+                access.report("Account changed. Choose the account again.");
+                return;
+            }
             if !access.allowed() {
                 access.report(
                     "Leave the call and finish any security operation before changing accounts.",
@@ -273,6 +285,12 @@ impl AccountAccessUi {
             };
             if let Err(error) = access.live.flush_drafts().await {
                 access.report(error.to_string());
+                return;
+            }
+            // The menu may have waited for a call and then a competing
+            // transition. Returning to the same account is a new selection.
+            if source.as_ref().is_some_and(|s| !s.is_current()) {
+                access.report("Account changed. Choose the account again.");
                 return;
             }
             let result = access.live.manager.switch_to(&id).await;

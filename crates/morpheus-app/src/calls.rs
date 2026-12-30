@@ -1774,8 +1774,8 @@ impl CallController {
     }
 
     /// Cancel capture and wait until the MatrixRTC leave has finished.
-    /// A failed leave remains blocked. Only `abandon_failed_leave` can clear
-    /// the block after the worker has terminated and local media has stopped.
+    /// An unconfirmed leave requires a separate cleanup acknowledgement
+    /// after the worker has terminated and local media has stopped.
     pub async fn end_call(&self) -> Result<(), CallControllerError> {
         self.end_call_matching(None, &|| true).await
     }
@@ -1811,6 +1811,9 @@ impl CallController {
         }
         let prior = {
             let slot = self.shared.slot.lock().await;
+            if observed.is_none() && !admit() {
+                return Err(CallControllerError::StaleCall);
+            }
             match &*slot {
                 // An observed leave acts only on its running call, below.
                 _ if observed.is_some() => None,
@@ -1882,6 +1885,10 @@ impl CallController {
         }
         let (cancel, mut done, token, presentation, account_id, room_id) = {
             let mut slot = self.shared.slot.lock().await;
+            // The status can change while reacquiring the slot for cancellation.
+            if observed.is_none() && !admit() {
+                return Err(CallControllerError::StaleCall);
+            }
             if let Some(observed) = observed
                 && !matches!(
                     &*slot,
@@ -1948,11 +1955,31 @@ impl CallController {
         }
     }
 
-    /// Explicitly clear a failed leave after local media has stopped and the
-    /// worker has ended. The caller must present a warning that the server may
-    /// still show a membership; this does not retry or confirm server leave.
-    pub async fn abandon_failed_leave(&self) -> Result<(), CallControllerError> {
-        self.abandon_failed_leave_after_opener(morpheus_rtc::wait_for_audio_device_release())
+    /// Bind confirmation to the status revision shown in this controller's dialog.
+    /// Only an explicit warning can acknowledge an uncertain server leave. This
+    /// neither retries the leave nor confirms that the membership was removed.
+    pub async fn confirm_dialog_leave(
+        &self,
+        shown: watch::Receiver<CallStatus>,
+        acknowledged: bool,
+    ) -> Result<(), CallControllerError> {
+        if !shown.same_channel(&self.subscribe_status()) || shown.has_changed().unwrap_or(true) {
+            return Err(CallControllerError::StaleCall);
+        }
+        {
+            let status = shown.borrow();
+            if !status.blocks_account_switch()
+                || matches!(*status, CallStatus::CleanupFailed { .. }) != acknowledged
+            {
+                return Err(CallControllerError::StaleCall);
+            }
+        }
+        if !acknowledged {
+            return self
+                .end_call_matching(None, &|| !shown.has_changed().unwrap_or(true))
+                .await;
+        }
+        self.abandon_failed_leave_after_opener(shown, morpheus_rtc::wait_for_audio_device_release())
             .await
     }
 
@@ -1961,14 +1988,17 @@ impl CallController {
     // opening a device or mutating RTC's retained global owner in app tests.
     async fn abandon_failed_leave_after_opener(
         &self,
+        shown: watch::Receiver<CallStatus>,
         opener: impl Future<Output = Result<(), morpheus_rtc::AudioDeviceReleaseError>>,
     ) -> Result<(), CallControllerError> {
         let (token, mut done) = {
             let slot = self.shared.slot.lock().await;
+            if shown.has_changed().unwrap_or(true) {
+                return Err(CallControllerError::StaleCall);
+            }
             match &*slot {
-                CallSlot::Idle => return Ok(()),
                 CallSlot::CleanupFailed { token, done } => (*token, done.clone()),
-                _ => return Err(CallControllerError::AlreadyBusy),
+                _ => return Err(CallControllerError::StaleCall),
             }
         };
         let _ = wait_cleanup_done(&mut done).await?;
@@ -1980,8 +2010,14 @@ impl CallController {
         morpheus_rtc::wait_for_ring_audio_release()
             .await
             .map_err(|error| CallControllerError::Cleanup(error.to_string()))?;
-        // No other call can start while this slot is blocked, so any live
-        // UI generation (including a rejoin's) belongs to this call.
+        // Another confirmation may have completed during media shutdown.
+        // Check ownership and local release under the same lock as the lease.
+        let mut slot = self.shared.slot.lock().await;
+        let same_call =
+            matches!(&*slot, CallSlot::CleanupFailed { token: current, .. } if *current == token);
+        if !same_call || shown.has_changed().unwrap_or(true) {
+            return Err(CallControllerError::StaleCall);
+        }
         if self.shared.active_audio_token.load(Ordering::SeqCst) != 0
             || self.shared.active_video_token.load(Ordering::SeqCst) != 0
             || self.shared.active_capture_workers.load(Ordering::SeqCst) != 0
@@ -1990,12 +2026,9 @@ impl CallController {
                 "native capture is still stopping; try again when the device releases it".into(),
             ));
         }
-        let mut slot = self.shared.slot.lock().await;
-        if matches!(&*slot, CallSlot::CleanupFailed { token: current, .. } if *current == token) {
-            *slot = CallSlot::Idle;
-            self.shared.release_update_lease();
-            self.shared.status.send_replace(CallStatus::Idle);
-        }
+        *slot = CallSlot::Idle;
+        self.shared.release_update_lease();
+        self.shared.status.send_replace(CallStatus::Idle);
         Ok(())
     }
 
@@ -4147,7 +4180,10 @@ mod tests {
         ));
         // The existing explicit warning path still requires an independently
         // joined ring. This synthetic case created no RTC owner, so it can clear.
-        controller.abandon_failed_leave().await.unwrap();
+        controller
+            .confirm_dialog_leave(controller.subscribe_status(), true)
+            .await
+            .unwrap();
         assert!(activity.try_install().is_ok());
     }
 
@@ -4179,6 +4215,66 @@ mod tests {
         ));
         controller.shared.finish_open_slot(token).await.unwrap();
         assert!(activity.try_install().is_ok());
+    }
+
+    #[tokio::test]
+    async fn queued_leave_cannot_acknowledge_a_new_or_repeated_warning() {
+        let (_root, controller) = test_controller();
+        let shared = &controller.shared;
+        let (token, _open) = shared
+            .reserve_open_slot("account-a", "!room-a:example.org")
+            .await
+            .unwrap();
+        // The user clicks Leave while the slot is still opening. Hold the
+        // slot until the ordinary confirmation is actually queued behind it.
+        let mut slot = shared.slot.lock().await;
+        let shown = controller.subscribe_status();
+        let mut ordinary = Box::pin(controller.confirm_dialog_leave(shown, false));
+        assert!(futures_util::poll!(ordinary.as_mut()).is_pending());
+        let warning = CallStatus::CleanupFailed {
+            account_id: "account-a".into(),
+            room_id: "!room-a:example.org".into(),
+            reason: "leave status unknown".into(),
+        };
+        let (_sender, done) = watch::channel(Some(Err("unconfirmed".to_owned())));
+        *slot = CallSlot::CleanupFailed { token, done };
+        shared.status.send_replace(warning.clone());
+        drop(slot);
+        let result = ordinary.await;
+        assert!(matches!(result, Err(CallControllerError::StaleCall)));
+
+        let first = controller.subscribe_status();
+        shared.status.send_replace(warning.clone());
+        let (_foreign, unrelated) = watch::channel(warning.clone());
+        for (shown, acknowledged) in [
+            (first, true),
+            (unrelated, true),
+            (controller.subscribe_status(), false),
+        ] {
+            assert!(matches!(
+                controller.confirm_dialog_leave(shown, acknowledged).await,
+                Err(CallControllerError::StaleCall)
+            ));
+        }
+
+        // The same warning can also be republished during native shutdown.
+        let shown = controller.subscribe_status();
+        let result = controller
+            .abandon_failed_leave_after_opener(shown, async {
+                shared.status.send_replace(warning);
+                Ok(())
+            })
+            .await;
+        assert!(matches!(result, Err(CallControllerError::StaleCall)));
+        assert!(matches!(
+            shared.update_activity.try_install(),
+            Err(UpdateError::CallActive)
+        ));
+        controller
+            .confirm_dialog_leave(controller.subscribe_status(), true)
+            .await
+            .unwrap();
+        assert!(shared.update_activity.try_install().is_ok());
     }
 
     #[tokio::test]
@@ -4220,7 +4316,10 @@ mod tests {
             controller.shared.update_activity.try_install(),
             Err(UpdateError::CallActive)
         ));
-        controller.abandon_failed_leave().await.unwrap();
+        controller
+            .confirm_dialog_leave(controller.subscribe_status(), true)
+            .await
+            .unwrap();
         assert!(!controller.status().blocks_account_switch());
         assert!(controller.shared.update_activity.try_install().is_ok());
     }
@@ -4244,7 +4343,9 @@ mod tests {
             });
         let (release, released) = oneshot::channel();
         let mut acknowledgement = Box::pin(
-            controller.abandon_failed_leave_after_opener(async { released.await.unwrap() }),
+            controller.abandon_failed_leave_after_opener(controller.subscribe_status(), async {
+                released.await.unwrap()
+            }),
         );
         assert!(futures_util::poll!(acknowledgement.as_mut()).is_pending());
         assert!(matches!(
@@ -4268,7 +4369,11 @@ mod tests {
             morpheus_rtc::AudioDeviceReleaseError::NativeClose,
         ] {
             assert!(matches!(
-                controller.abandon_failed_leave_after_opener(async { Err(error) }).await,
+                controller
+                    .abandon_failed_leave_after_opener(controller.subscribe_status(), async {
+                        Err(error)
+                    })
+                    .await,
                 Err(CallControllerError::Cleanup(reason)) if reason == error.to_string()
             ));
             assert!(controller.status().blocks_account_switch());
@@ -4280,7 +4385,7 @@ mod tests {
         // The server-leave warning is still an explicit acknowledgement: only
         // actual local completion allows its existing path to clear the lease.
         controller
-            .abandon_failed_leave_after_opener(async { Ok(()) })
+            .abandon_failed_leave_after_opener(controller.subscribe_status(), async { Ok(()) })
             .await
             .unwrap();
         assert!(matches!(controller.status(), CallStatus::Idle));
@@ -4310,7 +4415,11 @@ mod tests {
         }
         let waiting = {
             let controller = controller.clone();
-            tokio::spawn(async move { controller.abandon_failed_leave().await })
+            tokio::spawn(async move {
+                controller
+                    .confirm_dialog_leave(controller.subscribe_status(), true)
+                    .await
+            })
         };
         tokio::task::yield_now().await;
         assert!(!waiting.is_finished());
@@ -4346,7 +4455,9 @@ mod tests {
             .active_capture_workers
             .store(1, Ordering::SeqCst);
         assert!(matches!(
-            controller.abandon_failed_leave().await,
+            controller
+                .confirm_dialog_leave(controller.subscribe_status(), true)
+                .await,
             Err(CallControllerError::Cleanup(_))
         ));
         assert!(controller.status().blocks_account_switch());
@@ -4354,7 +4465,10 @@ mod tests {
             .shared
             .active_capture_workers
             .store(0, Ordering::SeqCst);
-        controller.abandon_failed_leave().await.unwrap();
+        controller
+            .confirm_dialog_leave(controller.subscribe_status(), true)
+            .await
+            .unwrap();
         assert!(!controller.status().blocks_account_switch());
     }
 
