@@ -198,6 +198,12 @@ jobs:
           # when the selected package source predates the provisioning helper.
           git show --no-ext-diff --no-textconv "$GITHUB_SHA:scripts/harden_linux_notice_host.py" |
             sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,ImageOS /usr/bin/python3 -I -B -
+      - name: Record Mac update start before provisioning
+        if: needs.scope.outputs.native_updates == 'true' && runner.os == 'macOS'
+        id: mac_update_clock
+        shell: bash
+        run: |
+          python3 -I -B -c 'import time; print("start_ns=" + str(time.monotonic_ns()))' >> "$GITHUB_OUTPUT"
       - name: Verify exact reviewed source checkout
         run: python3 scripts/package_revision.py --verify-checkout .
       - name: Check synthetic update runtime before building
@@ -640,6 +646,8 @@ jobs:
         run: python3 -I -B scripts/native_notice_source.py --prepare --gitleaks "$MORPHEUS_NATIVE_QA_SCANNER"
       - name: Verify synthetic installed Mac update transactions
         if: needs.scope.outputs.native_updates == 'true' && runner.os == 'macOS'
+        env:
+          MORPHEUS_MAC_JOB_START_NS: ${{ steps.mac_update_clock.outputs.start_ns }}
         shell: bash
         run: |
           set -euo pipefail
