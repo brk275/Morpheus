@@ -25,17 +25,27 @@ PID = 4242
 
 class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
     def environment(self):
-        return HOSTED | {"GITHUB_REPOSITORY": "brk275/Morpheus", "GITHUB_EVENT_NAME": "workflow_dispatch",
+        return HOSTED | {"GITHUB_REF": "refs/heads/main", "MORPHEUS_PACKAGE_SOURCE_REVISION": "a" * 40,
+                         "GITHUB_REPOSITORY": "brk275/Morpheus", "GITHUB_EVENT_NAME": "workflow_dispatch",
                          "GITHUB_ACTOR": "brk275", "GITHUB_TRIGGERING_ACTOR": "brk275", "GITHUB_ACTOR_ID": "42"}
 
     def event(self):
-        return {"repository": {"private": False, "full_name": "brk275/Morpheus",
+        return {"inputs": {"platform": "macos", "native_updates": "true", "source_revision": "a" * 40,
+                           "appimage_updates": "false", "appimage_capture": "false", "source_bundle": "false"},
+                "repository": {"private": False, "full_name": "brk275/Morpheus",
                                "owner": {"login": "brk275", "id": 42}}, "sender": {"login": "brk275", "id": 42}}
 
     def test_synthetic_execution_requires_explicit_public_owned_standard_mac_runner(self):
         with patch.object(update_qa.sys, "platform", "darwin"), patch.object(update_qa.platform, "machine", return_value="arm64"), \
                 patch.object(update_qa.os, "getuid", return_value=501, create=True), patch.object(update_qa.os, "geteuid", return_value=501, create=True):
             update_qa.hosted_guard(True, self.environment(), self.event())
+            for patch_inputs in ({"platform": "macos-x64"}, {"native_updates": False},
+                                 {"source_revision": "b" * 40}, {"source_bundle": "true"},
+                                 {"owner_age_recipient": "unexpected"}):
+                event = self.event()
+                event["inputs"].update(patch_inputs)
+                with self.assertRaises(update_qa.Refused):
+                    update_qa.hosted_guard(True, self.environment(), event)
             private = self.event()
             private["repository"]["private"] = True
             wrong_sender = self.event()

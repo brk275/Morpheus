@@ -769,6 +769,10 @@ It exports the exact reviewed tree twice, allowing only the existing app manifes
 and lockfile version substitutions (`-updateqa.1` and `-updateqa.2`). Each version
 uses one unchanged native-calls release build through pinned Cargo Packager 0.11.8
 and the normal Mac package configuration and bounded unsigned payload producer.
+Both app bundles receive the same ad hoc resource seal as the ordinary DMG
+before archiving. The driver verifies each installed copy before starting the
+transaction, the retained previous bundle after a successful upgrade, and the
+final app after every upgrade, rejection or recovery case.
 The two builds share a fresh build-time nonce and an instrumented persistence
 cohort that cannot match shipping binaries or another run. In-memory package
 version/output/binary-directory overrides do not alter shipping configuration.

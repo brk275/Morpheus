@@ -29,11 +29,13 @@ import time
 import tomllib
 
 if __package__:
+    from . import macos_package_tools as tools
     from . import macos_package_ui as owned, package as packaging, native_notices as notices
     from . import package_smoke as smoke, prepare_macos_update as payload
     from .package_revision import (MAX_EXPORT_BYTES, expected_revision, source_export_members,
                                    verify_checkout, versioned_source_bytes, verify_versioned_export)
 else:
+    import macos_package_tools as tools
     import macos_package_ui as owned
     import package as packaging
     import native_notices as notices
@@ -140,6 +142,18 @@ def hosted_guard(explicit, environment=None, event=None):
             and owner.get("login") == sender.get("login") == "brk275"
             and type(owner.get("id")) is int and owner["id"] > 0 and sender.get("id") == owner["id"]
             and environment.get("GITHUB_ACTOR_ID") == str(owner["id"]))
+    inputs = event.get("inputs")
+    require(environment.get("GITHUB_REF") == "refs/heads/main" and type(inputs) is dict)
+    arch = {"arm64": "macos-arm64", "x86_64": "macos-x64"}[platform.machine()]
+    require(inputs.get("platform") in ("macos", arch)
+            and (inputs.get("native_updates") is True or inputs.get("native_updates") == "true")
+            and not inputs.get("owner_age_recipient")
+            and all(inputs.get(key) is False or inputs.get(key) == "false"
+                    for key in ("appimage_updates", "appimage_capture", "source_bundle")))
+    selected = environment.get("MORPHEUS_PACKAGE_SOURCE_REVISION", "")
+    requested = inputs.get("source_revision")
+    require(re.fullmatch(r"[0-9a-f]{40}", selected)
+            and (requested == selected or requested == "" and selected == environment.get("GITHUB_SHA")))
     forbidden = {"CARGO_PACKAGER_SIGN_PRIVATE_KEY", "CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD",
                  "MORPHEUS_UPDATE_FEED", "MORPHEUS_UPDATE_PUBLIC_KEY", "MORPHEUS_TIMELINE_ACCEPTANCE_BUILD",
                  "MORPHEUS_MAC_UPDATE_ACCEPTANCE_BUILD", "MORPHEUS_MAC_UPDATE_ACCEPTANCE_PLAN",
@@ -404,7 +418,10 @@ def build_bundle(commands, source, target, version, nonce, index, notice_bundle,
     # remains unchanged and separate; this route retains its actual .app bytes.
     commands.run(["cargo", "packager", "--release", "--config", json.dumps(config), "--formats", formats],
                  cwd=source, extra={"CARGO_TARGET_DIR": str(target), "MORPHEUS_MAC_UPDATE_ACCEPTANCE_BUILD": nonce},
-                 seconds=3300)
+                 # A cold native release build can exceed 55 minutes. Keep
+                 # the existing job limit and the shorter warm rebuild bound.
+                 seconds=6300 if index == 1 else 3300)
+    tools.seal_preview(artifact / "Morpheus.app")
     arch = {"arm64": "aarch64", "x86_64": "x86_64"}[platform.machine()]
     receipt = payload.prepare_update(artifact / "Morpheus.app", artifact / "Morpheus.app.tar.gz",
                                      version=version, arch=arch, root=source, notice_contents=notice_contents)
@@ -493,6 +510,7 @@ def run_case(commands, case, old, old_receipt, new_receipt, public, signature, n
     private_new(root / "events")
     installed = root / "Morpheus.app"
     copy_bundle(old / "Morpheus.app", installed, old_receipt["bundle_sha256"])
+    tools.verify_seal(installed)
     plan = {"schema": 1, "nonce": nonce, "case": case, "old_version": old_receipt["version"],
             "new_version": new_receipt["version"], "old_tree_sha256": old_receipt["bundle_sha256"],
             "new_tree_sha256": new_receipt["bundle_sha256"], "archive_sha256": new_receipt["sha256"],
@@ -533,6 +551,7 @@ def run_case(commands, case, old, old_receipt, new_receipt, public, signature, n
             journal = json.loads(bounded(root / STATE / "journal.json", 16 * 1024), object_pairs_hook=closed_object)
             require(journal["phase"] == "Committed" and journal["new_hash"] == new_receipt["bundle_sha256"]
                     and payload._snapshot(root / STATE / "previous.app")["tree_sha256"] == old_receipt["bundle_sha256"])
+            tools.verify_seal(root / STATE / "previous.app")
         if case in {"upgrade", "tampered_stage", "after_apply_recovery"}:
             restarted, restart_log = commands.start([str(installed / APP)], extra=actor_env)
             commands.finish_actor(restarted, restart_log, seconds=420)
@@ -541,6 +560,7 @@ def run_case(commands, case, old, old_receipt, new_receipt, public, signature, n
             and not (root / STATE / "journal.json").exists()
             and not (root / STATE / "previous.app").exists()
             and not (root / STATE / "next.app").exists())
+    tools.verify_seal(installed)
     if case == "upgrade":
         private_write(root / "events/upgrade_and_committed_restart", MARKER_BYTES)
     elif case in {"tampered_stage", "trial_failure_rollback"}:
@@ -673,6 +693,7 @@ def main():
         for case in CASES:
             report["stage"] = case
             report["checks"][case] = run_case(commands, case, old, old_receipt, new_receipt, public, signature, nonce)
+        report["checks"]["installed_resource_seals"] = True
         report["checks"]["synthetic_parent_kernel_exit"] = True
         report["checks"]["owned_helper_kernel_exit"] = True
         report["checks"]["no_cleanup_after_apply_interruption"] = True

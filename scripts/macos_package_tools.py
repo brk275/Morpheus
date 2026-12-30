@@ -302,11 +302,16 @@ def seal_for_dmg(environment):
     require(kind in {"app", "dmg"})
     if kind == "app":
         return
+    seal_preview(ROOT / "dist" / "Morpheus.app")
+
+
+def seal_preview(bundle):
+    """Called only after admission by the ordinary or installed update driver."""
     if __package__:
         from . import prepare_macos_update as payload
     else:
         import prepare_macos_update as payload
-    bundle = ROOT / "dist" / payload.ROOT_NAME
+    require(bundle.name == payload.ROOT_NAME)
     directory(bundle)
     # Reject linked, foreign, extra or already signed content before mutation.
     snapshot = payload._snapshot(bundle)
