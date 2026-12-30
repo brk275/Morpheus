@@ -69,6 +69,11 @@ SCANNER_SHA256 = {
     "x86_64": "cee01fea7173f1b779dff188e1c26ecbcb4027d394acc573b23aaf0be260e291",
 }
 MAX_LOG = 64 * 1024 * 1024
+# Share one monotonic work window inside the 150-minute job. Allow 25
+# minutes outside it for runner provisioning, final scans and cleanup.
+WORK_SECONDS = 125 * 60
+TRANSACTION_RESERVE = 5 * 60
+REBUILD_RESERVE = 15 * 60
 MAX_ARCHIVE = MAX_EXPORT_BYTES
 MARKER_BYTES = b'{"passed":true}\n'
 APP = Path("Contents/MacOS/morpheus-app")
@@ -177,7 +182,8 @@ def execution_environment(environment):
 
 
 class Commands:
-    def __init__(self, root, environment):
+    def __init__(self, root, environment, *, deadline):
+        self.deadline = deadline
         self.root, self.environment = root, environment
         self.logs = private_new(root / "logs")
         self.sequence = 0
@@ -185,21 +191,26 @@ class Commands:
         self.helper_observers = []
         self.cleanup_failed = False
 
-    def start(self, argv, *, cwd=None, extra=None):
+    def start(self, argv, *, cwd=None, extra=None, cutoff=None):
+        deadline = self.deadline if cutoff is None else min(self.deadline, cutoff)
+        require(time.monotonic() < deadline)
         self.sequence += 1
         path = self.logs / f"{self.sequence:03d}.log"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as output:
+            require(time.monotonic() < deadline)
             process = subprocess.Popen(argv, cwd=cwd, env=self.environment | (extra or {}),
                                        stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                        start_new_session=True)
         self.pending.append(process)
         return process, path
 
-    def finish(self, process, path, *, seconds, allow_stop=False):
+    def finish(self, process, path, *, seconds, allow_stop=False, cutoff=None):
         failure, terminal = None, False
         try:
-            deadline = time.monotonic() + seconds
+            deadline = min(self.deadline, time.monotonic() + seconds)
+            if cutoff is not None:
+                deadline = min(deadline, cutoff)
             # Do not reap until owned-group cleanup proves empty. A poll or
             # log-bound failure is just as terminal for a build/signer command
             # as a deadline; every such failure must stop its retained group.
@@ -210,7 +221,7 @@ class Commands:
                     break
                 require(path.lstat().st_size <= MAX_LOG and time.monotonic() < deadline)
                 time.sleep(0.05)
-            require(path.lstat().st_size <= MAX_LOG and status == 0)
+            require(path.lstat().st_size <= MAX_LOG and status == 0 and time.monotonic() < deadline)
         except BaseException as error:
             failure = error
         finally:
@@ -228,9 +239,9 @@ class Commands:
         if failure is not None:
             raise failure
 
-    def run(self, argv, *, cwd=None, extra=None, seconds=180):
-        process, path = self.start(argv, cwd=cwd, extra=extra)
-        self.finish(process, path, seconds=seconds, allow_stop=True)
+    def run(self, argv, *, cwd=None, extra=None, seconds=180, cutoff=None):
+        process, path = self.start(argv, cwd=cwd, extra=extra, cutoff=cutoff)
+        self.finish(process, path, seconds=seconds, allow_stop=True, cutoff=cutoff)
         return path
 
     def finish_actor(self, process, path, *, seconds=180, expected=0):
@@ -239,7 +250,7 @@ class Commands:
         # retained kernel registration. This is not a group-drain assertion.
         failure, terminal = None, False
         try:
-            deadline = time.monotonic() + seconds
+            deadline = min(self.deadline, time.monotonic() + seconds)
             while True:
                 status = smoke.process_status(process)
                 if status is not None:
@@ -247,7 +258,7 @@ class Commands:
                     break
                 require(path.lstat().st_size <= MAX_LOG and time.monotonic() < deadline)
                 time.sleep(0.05)
-            require(path.lstat().st_size <= MAX_LOG)
+            require(path.lstat().st_size <= MAX_LOG and time.monotonic() < deadline)
         except BaseException as error:
             failure = error
         finally:
@@ -345,7 +356,7 @@ class HelperExit:
 
     def finish(self, *, expected, seconds=420):
         try:
-            deadline = time.monotonic() + seconds
+            deadline = min(self.commands.deadline, time.monotonic() + seconds)
             while True:
                 remaining = deadline - time.monotonic()
                 require(remaining > 0)
@@ -353,7 +364,7 @@ class HelperExit:
                 if not events:
                     continue
                 status = self.record_terminal(events)
-                require(status == expected)
+                require(status == expected and time.monotonic() < deadline)
                 return
         except BaseException:
             if not self.terminal:
@@ -418,9 +429,10 @@ def build_bundle(commands, source, target, version, nonce, index, notice_bundle,
     # remains unchanged and separate; this route retains its actual .app bytes.
     commands.run(["cargo", "packager", "--release", "--config", json.dumps(config), "--formats", formats],
                  cwd=source, extra={"CARGO_TARGET_DIR": str(target), "MORPHEUS_MAC_UPDATE_ACCEPTANCE_BUILD": nonce},
-                 # A cold native release build can exceed 55 minutes. Keep
-                 # the existing job limit and the shorter warm rebuild bound.
-                 seconds=6300 if index == 1 else 3300)
+                 # A cold compile may borrow unused time, but can never
+                 # consume the second build or transaction reserves.
+                 seconds=6300 if index == 1 else 3300,
+                 cutoff=commands.deadline - TRANSACTION_RESERVE - (REBUILD_RESERVE if index == 1 else 0))
     tools.seal_preview(artifact / "Morpheus.app")
     arch = {"arm64": "aarch64", "x86_64": "x86_64"}[platform.machine()]
     receipt = payload.prepare_update(artifact / "Morpheus.app", artifact / "Morpheus.app.tar.gz",
@@ -482,12 +494,13 @@ def event_seen(root, token):
         return False
 
 
-def wait_event(root, token, process, log, seconds=160):
-    deadline = time.monotonic() + seconds
+def wait_event(root, token, process, log, *, cutoff, seconds=160):
+    deadline = min(cutoff, time.monotonic() + seconds)
     while not event_seen(root, token):
         require(smoke.process_status(process) is None and log.lstat().st_size <= MAX_LOG
                 and time.monotonic() < deadline)
         time.sleep(0.05)
+    require(time.monotonic() < deadline)
 
 
 def tamper_staged_resource(root):
@@ -520,7 +533,7 @@ def run_case(commands, case, old, old_receipt, new_receipt, public, signature, n
     process, log = commands.start([str(installed / APP), "--morpheus-mac-qa-prepare"], extra=actor_env)
     observer = None
     if case in {"tampered_stage", "prepared_restart"}:
-        wait_event(root, "prepared", process, log)
+        wait_event(root, "prepared", process, log, cutoff=commands.deadline)
         require(not event_seen(root, "helper_ready_lease_held"))
         if case == "tampered_stage":
             tamper_staged_resource(root)
@@ -532,7 +545,7 @@ def run_case(commands, case, old, old_receipt, new_receipt, public, signature, n
             commands.finish_actor(process, log, expected=-signal.SIGKILL)
             process, log = commands.start([str(installed / APP)], extra=actor_env)
     if case in HELPER_CASES:
-        wait_event(root, "helper_ticket_ready", process, log)
+        wait_event(root, "helper_ticket_ready", process, log, cutoff=commands.deadline)
         observer = HelperExit(commands, process, root, nonce, old_receipt, new_receipt)
         private_write(root / "events/helper_observer_armed", MARKER_BYTES)
     commands.finish_actor(process, log, seconds=420)
@@ -573,7 +586,7 @@ def run_case(commands, case, old, old_receipt, new_receipt, public, signature, n
 
 
 def wait_helper_event(root, token, observer):
-    deadline = time.monotonic() + 180
+    deadline = min(observer.commands.deadline, time.monotonic() + 180)
     while not event_seen(root, token):
         require(time.monotonic() < deadline)
         # The helper has a retained immutable registration. An early terminal
@@ -583,6 +596,7 @@ def wait_helper_event(root, token, observer):
             observer.record_terminal(early)
             raise Refused("mac_update_acceptance")
         time.sleep(0.05)
+    require(time.monotonic() < deadline)
 
 
 def scan_logs(commands, scanner):
@@ -635,6 +649,7 @@ def processes_in_fixture(root):
 
 
 def main():
+    deadline = time.monotonic() + WORK_SECONDS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute-on-free-hosted-runner", action="store_true")
     parser.add_argument("--source", type=Path, required=True)
@@ -665,7 +680,7 @@ def main():
         private_new(root / "tmp")
         private_new(root / "payload")
         environment = execution_environment(os.environ) | {"TMPDIR": str(root / "tmp"), "RUST_LOG": "warn", "RUST_BACKTRACE": "0"}
-        commands = Commands(root, environment)
+        commands = Commands(root, environment, deadline=deadline)
         commands.scanner = scanner
         version_log = commands.run(["cargo", "packager", "--version"])
         scan_logs(commands, scanner)
@@ -691,6 +706,7 @@ def main():
         public, signature = sign_payload(commands, archive)
         report["checks"]["official_disposable_signer"] = True
         for case in CASES:
+            require(time.monotonic() < deadline)
             report["stage"] = case
             report["checks"][case] = run_case(commands, case, old, old_receipt, new_receipt, public, signature, nonce)
         report["checks"]["installed_resource_seals"] = True
@@ -701,6 +717,7 @@ def main():
         report["source_revision"] = revision
         report["artifacts"] = [{key: receipt[key] for key in ("version", "arch", "persistence", "sha256", "bundle_sha256")}
                                for receipt in (old_receipt, new_receipt)]
+        require(time.monotonic() < deadline)
         completed = True
     except Exception:
         # Details and exceptions can contain user/toolchain paths. The private

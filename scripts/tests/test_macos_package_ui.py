@@ -79,8 +79,33 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
         self.assertFalse({"DYLD_IMAGE_SUFFIX", "MORPHEUS_UPDATE_PUBLIC_KEY", "GITHUB_TOKEN",
                           "MORPHEUS_MAC_UPDATE_ACCEPTANCE_PLAN", "RUSTFLAGS"}.intersection(selected))
 
+    def test_exhausted_build_reserve_prevents_launch(self):
+        commands = object.__new__(update_qa.Commands)
+        commands.deadline = 500
+        with patch.object(update_qa.time, "monotonic", return_value=200), patch.object(
+                update_qa.subprocess, "Popen") as launch:
+            with self.assertRaises(update_qa.Refused):
+                commands.run(["cargo"], seconds=3300, cutoff=commands.deadline - update_qa.TRANSACTION_RESERVE)
+            launch.assert_not_called()
+
+    def test_late_tool_exit_is_drained_even_when_shared_budget_expires_first(self):
+        for deadline, cutoff in [(500, 200), (200, None)]:
+            commands = object.__new__(update_qa.Commands)
+            commands.deadline = deadline
+            process, log = Mock(), Mock()
+            log.lstat.return_value.st_size = 0
+            commands.pending = [process]
+            with self.subTest(deadline=deadline), patch.object(update_qa.time, "monotonic", side_effect=[195, 201]), \
+                    patch.object(update_qa.smoke, "process_status", return_value=0), \
+                    patch.object(update_qa.owned, "stop_group") as stop:
+                with self.assertRaises(update_qa.Refused):
+                    commands.finish(process, log, seconds=3300, allow_stop=True, cutoff=cutoff)
+                stop.assert_called_once_with(process)
+                self.assertEqual(commands.pending, [])
+
     def test_actor_deadline_preserves_owned_monitor_without_killing_orphan_pids(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(returncode=None), Mock()
         log.lstat.return_value.st_size = 0
         with patch.object(update_qa.smoke, "process_status", return_value=None), \
@@ -92,6 +117,7 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
 
     def test_nonactor_log_bound_failure_stops_and_drains_its_retained_group(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(returncode=None), Mock()
         commands.pending, commands.cleanup_failed = [process], False
         log.lstat.return_value.st_size = update_qa.MAX_LOG + 1
@@ -106,6 +132,7 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
 
     def test_nonactor_poll_failure_retains_original_error_and_marks_failed_group_cleanup(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(returncode=None), Mock()
         commands.pending, commands.cleanup_failed = [process], False
         original, cleanup = OSError("fixture polling error"), OSError("fixture cleanup error")
@@ -120,6 +147,7 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
 
     def test_successful_nonactor_still_fails_when_owned_group_drain_cannot_be_proved(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(returncode=None), Mock()
         commands.pending, commands.cleanup_failed = [process], False
         log.lstat.return_value.st_size = 0
@@ -134,6 +162,7 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
 
     def test_live_actor_log_bound_failure_preserves_its_monitor_and_helper_ownership(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(returncode=None), Mock()
         commands.pending, commands.cleanup_failed = [process], False
         log.lstat.return_value.st_size = update_qa.MAX_LOG + 1
@@ -166,6 +195,7 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "POSIX owned-child observation")
     def test_terminal_synthetic_actor_is_reaped_without_group_or_orphan_pid_signal(self):
         commands = object.__new__(update_qa.Commands)
+        commands.deadline = float("inf")
         process, log = Mock(pid=PID, returncode=None), Mock()
         process.wait.return_value = 0
         log.lstat.return_value.st_size = 0
@@ -216,7 +246,8 @@ class InstalledUpdateTransactionBoundaryTests(unittest.TestCase):
         observer = object.__new__(update_qa.HelperExit)
         observer.pid, observer.cookie, observer.terminal = PID + 1, 17, False
         observer.queue = Mock()
-        observer.commands = types.SimpleNamespace(helper_observers=[observer], cleanup_failed=False)
+        observer.commands = types.SimpleNamespace(helper_observers=[observer], cleanup_failed=False,
+                                                 deadline=float("inf"))
         return observer
 
     def kernel_event(self, **changes):
