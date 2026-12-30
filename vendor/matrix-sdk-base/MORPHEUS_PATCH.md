@@ -139,7 +139,12 @@ execution was used to claim acceptance.
 
 After an encrypted sticky call joins, Morpheus offers up to eight distinct
 pending sessions from that joined room to the SDK's existing backup worker.
+Roster readers share up to three delayed passes per pending episode.
+Clearing the queue restores the budget but never shortens the cooldown.
 Selection skips expired and oversized events and keeps the queue intact.
+A weak reference to the last selection lets successive passes reach older
+sessions without holding their ciphertext after removal. If that event has
+left the queue, selection starts again at the newest event.
 The client still controls backup policy, availability, deduplication and
 backoff. Only normal SDK decryption can supply membership. A new account
 without a backed-up room key still needs the sender to renew membership.

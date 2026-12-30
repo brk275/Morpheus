@@ -213,6 +213,9 @@ struct State {
     map: EphemeralMap,
     /// Encrypted sticky events awaiting their room key, oldest first.
     pending: Vec<Arc<PendingEvent>>,
+    /// Continue before the last session offered, without retaining its ciphertext.
+    #[cfg(feature = "e2e-encryption")]
+    backup_cursor: Weak<PendingEvent>,
     keyless: keyless::KeylessState,
 }
 
@@ -258,13 +261,22 @@ impl StickyEvents {
     #[cfg(feature = "e2e-encryption")]
     #[doc(hidden)]
     pub fn pending_backup_events(&self) -> Vec<Raw<AnySyncTimelineEvent>> {
-        let state = self.inner.state.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         let now = now_ms();
+        let pending = &state.pending;
+        // Walk newest first, then wrap once. Expiry, decryption and eviction can
+        // remove the anchor, in which case restart at the newest live event.
+        let end = state
+            .backup_cursor
+            .upgrade()
+            .and_then(|last| pending.iter().position(|event| Arc::ptr_eq(event, &last)))
+            .unwrap_or(pending.len());
         let mut seen = BTreeSet::new();
-        state
-            .pending
+        let mut cursor = Weak::new();
+        let events = pending[..end]
             .iter()
             .rev()
+            .chain(pending[end..].iter().rev())
             .filter(|event| event.meta.expires_at > now && event.event.json().get().len() <= 65_536)
             .filter_map(|event| {
                 let id = event.session_id()?;
@@ -273,10 +285,13 @@ impl StickyEvents {
                 if id.len() != 43 || !id.bytes().all(valid) || !seen.insert(id) {
                     return None;
                 }
+                cursor = Arc::downgrade(event);
                 Some(event.event.clone())
             })
             .take(8)
-            .collect()
+            .collect();
+        state.backup_cursor = cursor;
+        events
     }
 
     /// Subscribe to the changes of the map.
@@ -494,6 +509,10 @@ impl StickyEvents {
         let removed = {
             let mut state = self.inner.state.lock().unwrap();
             state.pending.clear();
+            #[cfg(feature = "e2e-encryption")]
+            {
+                state.backup_cursor = Weak::new();
+            }
             state.map.clear(now_ms())
         };
 
@@ -711,6 +730,37 @@ mod tests {
         assert_eq!(sticky.pending_backup_events().len(), 8);
         sticky.clear();
         assert!(sticky.pending_backup_events().is_empty());
+    }
+
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_backup_selection_rotates_without_reordering_the_queue() {
+        use std::sync::Arc;
+
+        let sticky = StickyEvents::new(room_id!("!room:localhost").to_owned());
+        let deadline = now_ms() + 60_000;
+        let mut batch = Vec::new();
+        for i in 0..10 {
+            let mut item = pending(Some(&format!("{i:043}")), deadline);
+            item.event = serde_json::from_value(json!({ "n": i })).unwrap();
+            batch.push(item);
+        }
+        sticky.park(batch);
+        let original = sticky.pending_snapshot(None);
+        let select = || {
+            sticky
+                .pending_backup_events()
+                .iter()
+                .map(|event| event.get_field::<u32>("n").unwrap().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(select(), [9, 8, 7, 6, 5, 4, 3, 2]);
+        assert_eq!(select(), [1, 0, 9, 8, 7, 6, 5, 4]);
+        let after = sticky.pending_snapshot(None);
+        assert_eq!(original.len(), after.len());
+        assert!(original.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b)));
+        sticky.clear();
+        assert!(select().is_empty());
     }
 
     #[cfg(feature = "e2e-encryption")]

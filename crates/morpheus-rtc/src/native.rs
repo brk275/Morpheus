@@ -1,9 +1,10 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 pub use matrix_rtc_call_sdk::livekit::MediaFailureSnapshot;
@@ -202,10 +203,40 @@ impl CallLease {
     }
 }
 
+/// Share the delayed backup budget across all roster readers for one join.
+/// Allow a new episode after the queue drains, preserving the cooldown
+/// even across UI restarts and rapid changes to the pending queue.
+struct PendingRecovery {
+    next: Instant,
+    remaining: u8,
+}
+
+impl PendingRecovery {
+    fn new(now: Instant) -> Self {
+        Self {
+            next: now + Duration::from_secs(10),
+            remaining: 3,
+        }
+    }
+
+    fn claim(&mut self, now: Instant, pending: bool) -> bool {
+        if !pending {
+            self.remaining = 3;
+            return false;
+        }
+        if self.remaining == 0 || now < self.next {
+            return false;
+        }
+        self.remaining -= 1;
+        self.next = now + Duration::from_secs(30);
+        true
+    }
+}
+
 struct ActiveCall {
     call: LiveKitCall,
     lease: CallLease,
-    encrypted_sticky: bool,
+    recovery: Option<Mutex<PendingRecovery>>,
     /// Subscribed as soon as the join returns, so a host that starts watching
     /// later still sees an early end or connection-health change.
     events: Option<tokio::sync::broadcast::Receiver<crate::RtcCallEvent>>,
@@ -614,7 +645,7 @@ impl RtcService {
         let active = ActiveCall {
             call,
             lease,
-            encrypted_sticky,
+            recovery: encrypted_sticky.then(|| Mutex::new(PendingRecovery::new(Instant::now()))),
             events,
         };
         self.calls.insert(room_id.to_owned(), active);
@@ -639,8 +670,10 @@ impl RtcService {
         let lease = &active.lease;
         let user = self.client.user_id().map(|id| id.as_str());
         let device = self.client.device_id().map(|id| id.as_str());
-        if !active.encrypted_sticky
-            || !lease.is_active()
+        let Some(recovery) = &active.recovery else {
+            return false;
+        };
+        if !lease.is_active()
             || user != Some(lease.account_user_id.as_str())
             || device != Some(lease.account_device_id.as_str())
         {
@@ -649,15 +682,19 @@ impl RtcService {
         let Ok(room) = self.ensure_loaded_room(room_id) else {
             return false;
         };
-        if room.state() != matrix_sdk::RoomState::Joined
-            || !room.sticky_events().has_pending_decryption()
-        {
+        if room.state() != matrix_sdk::RoomState::Joined {
             return false;
         }
+        let pending = room.sticky_events().has_pending_decryption();
         if recover {
-            room.recover_pending_sticky_events();
+            let due = recovery
+                .lock()
+                .is_ok_and(|mut budget| budget.claim(Instant::now(), pending));
+            if due && lease.is_active() {
+                room.recover_pending_sticky_events();
+            }
         }
-        true
+        pending
     }
 
     pub fn call(&self, room_id: &str) -> Option<&LiveKitCall> {
@@ -699,13 +736,25 @@ impl RtcService {
     /// A caller can use `call(room_id).subscribe_participants()` as its change
     /// signal, then read this stable Morpheus snapshot after each update.
     pub fn participants(&self, room_id: &str) -> Result<Vec<ParticipantInfo>, RtcError> {
+        self.participant_snapshot(room_id)
+            .map(|(members, _)| members)
+    }
+
+    /// Read the roster and whether encrypted updates are still pending. Roster
+    /// polling drives bounded backup recovery even without a video presenter.
+    pub fn participant_snapshot(
+        &self,
+        room_id: &str,
+    ) -> Result<(Vec<ParticipantInfo>, bool), RtcError> {
         let call = self.calls.get(room_id).ok_or(RtcError::NotJoined)?;
-        Ok(call
+        let pending = self.pending_call_updates(room_id, true);
+        let members = call
             .call
             .participants()
             .into_iter()
             .map(Into::into)
-            .collect())
+            .collect();
+        Ok((members, pending))
     }
 
     /// Read the optional Morpheus presentation marker from the homeserver.
@@ -819,6 +868,29 @@ mod tests {
     use matrix_rtc_call_sdk::StreamState;
 
     use super::*;
+
+    #[test]
+    fn delayed_membership_recovery_is_shared_and_bounded_per_join() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let budget = Mutex::new(PendingRecovery::new(start));
+        let poll = |time, pending| budget.lock().unwrap().claim(at(time), pending);
+        assert!(!poll(9, true));
+        for seconds in [20, 50, 80] {
+            assert!(poll(seconds, true));
+            assert!(!poll(seconds, true));
+            assert!(!poll(seconds + 29, true));
+        }
+        assert!(!poll(500, true));
+        assert!(!poll(501, false));
+        assert!(poll(502, true));
+        assert!(!poll(503, false));
+        assert!(!poll(504, true));
+        assert!(poll(532, true));
+        let mut rejoined = PendingRecovery::new(at(501));
+        assert!(!rejoined.claim(at(502), true));
+        assert!(rejoined.claim(at(511), true));
+    }
 
     #[test]
     fn default_slot_matches_pinned_rtc_room_slot() {
