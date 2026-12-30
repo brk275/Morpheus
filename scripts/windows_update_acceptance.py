@@ -390,7 +390,9 @@ _BUILD_SUBSTAGES = frozenset(("unavailable", "source_export", "notices_prepare",
 
 
 _ACTOR_STEPS = dict(enumerate(("host", "plan_input", "directories", "plan_read", "plan_contract",
-                               "identity", "dispatch", "session", "payload", "transaction"), 40))
+                               "identity", "dispatch", "session", "payload", "transaction",
+                               "state_directory", "state_lock", "registry_open", "marker", "uninstaller",
+                               "inventory", "registration", "entry_hash", "image", "journal"), 40))
 _CLEANUP_GUARDS = {"walk", "inventory", "compiler_link", "fixture_link", "compiler_reparse"}
 
 

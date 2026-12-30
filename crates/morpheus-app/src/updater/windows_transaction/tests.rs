@@ -1,6 +1,23 @@
 use super::*;
 use payload::{MAGIC, UNINSTALL_CONTRACT};
 
+#[test]
+fn windows_ledger_uses_native_components_under_verbatim_roots() {
+    let root = Path::new(r"\\?\C:\owned\installed");
+    for name in all_paths() {
+        let path = ledger_path(root, name).unwrap();
+        assert!(path.starts_with(root));
+        assert!(!path.as_os_str().to_string_lossy().contains('/'));
+    }
+    assert_eq!(
+        ledger_path(root, "themes/aurora.toml").unwrap(),
+        root.join("themes").join("aurora.toml")
+    );
+    for name in ["../LICENSE", r"themes\aurora.toml", "LICENSE:stream", ""] {
+        assert!(ledger_path(root, name).is_err());
+    }
+}
+
 fn identity(version: &str) -> Identity {
     Identity {
         protocol: 2,

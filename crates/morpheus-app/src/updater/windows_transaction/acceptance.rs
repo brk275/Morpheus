@@ -95,7 +95,7 @@ fn guard() -> Result<(), UpdateError> {
 // No path, event data, credential, command line or error text is emitted.
 static STEP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(40);
 
-fn step(value: u8) {
+pub(super) fn step(value: u8) {
     STEP.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 

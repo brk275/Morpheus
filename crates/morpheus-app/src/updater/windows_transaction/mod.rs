@@ -349,8 +349,17 @@ fn enumerate(root: &Path, complete: bool) -> Result<Vec<String>, UpdateError> {
     Ok(found)
 }
 
+// Manifest paths use portable separators. Resolve only exact ledger names
+// and append native components to the handle-derived verbatim drive path.
+fn ledger_path(root: &Path, name: &str) -> Result<PathBuf, UpdateError> {
+    if !all_paths().any(|allowed| allowed == name) {
+        return Err(UpdateError::CorruptStage);
+    }
+    Ok(root.join(name.replace('/', r"\")))
+}
+
 fn check_entry(root: &Path, entry: &Entry) -> Result<(), UpdateError> {
-    let bytes = native::read(&root.join(&entry.path), entry.bytes)?;
+    let bytes = native::read(&ledger_path(root, &entry.path)?, entry.bytes)?;
     if bytes.len() as u64 != entry.bytes || hash(&bytes) != entry.sha256 {
         return Err(UpdateError::RecoveryRequired);
     }
@@ -368,10 +377,14 @@ fn check_tree(
     if hash(&marker) != marker_hash || Manifest::parse(&marker)? != *manifest {
         return Err(UpdateError::RecoveryRequired);
     }
+    #[cfg(morpheus_windows_update_acceptance)]
+    acceptance::step(57);
     for entry in &manifest.files {
         check_entry(root, entry)?;
     }
     check_entry(root, uninstaller)?;
+    #[cfg(morpheus_windows_update_acceptance)]
+    acceptance::step(58);
     let executable = native::read(&root.join("morpheus-app.exe"), MAX_UPDATE_BYTES)?;
     let executable_identity = pe_identity(&executable).map_err(|error| match error {
         UpdateError::UnsupportedPackage => {
@@ -401,8 +414,14 @@ impl WindowsSession {
         let root = native::Directory::open(root)?;
         let mut state = root.path.as_os_str().to_os_string();
         state.push(".morpheus-update");
+        #[cfg(morpheus_windows_update_acceptance)]
+        acceptance::step(50);
         let state = native::create_directory(Path::new(&state))?;
+        #[cfg(morpheus_windows_update_acceptance)]
+        acceptance::step(51);
         let lock = native::lock(&state.path.join("lock"))?;
+        #[cfg(morpheus_windows_update_acceptance)]
+        acceptance::step(52);
         let registry = native::Registry::open()?;
         Ok(Self {
             root,
@@ -458,6 +477,8 @@ impl WindowsSession {
         native::Directory::open(&self.state.path.join(&journal.id))
     }
     fn current(&self) -> Result<(Manifest, Vec<u8>, Entry, native::Registration), UpdateError> {
+        #[cfg(morpheus_windows_update_acceptance)]
+        acceptance::step(53);
         let marker = native::read(&self.root.path.join(MARKER), MARKER_LIMIT as u64)?;
         let manifest = Manifest::parse(&marker)?;
         if manifest.identity != self.identity {
@@ -465,6 +486,8 @@ impl WindowsSession {
                 StartupUnsupportedReason::MarkerIdentity,
             ));
         }
+        #[cfg(morpheus_windows_update_acceptance)]
+        acceptance::step(54);
         let uninstaller = native::read(&self.root.path.join(UNINSTALLER), 16 * 1024 * 1024)?;
         if uninstaller.len() < 64 || &uninstaller[..2] != b"MZ" {
             return Err(startup_unsupported(
@@ -476,7 +499,11 @@ impl WindowsSession {
             bytes: uninstaller.len() as u64,
             sha256: hash(&uninstaller),
         };
+        #[cfg(morpheus_windows_update_acceptance)]
+        acceptance::step(55);
         check_tree(&self.root.path, &manifest, &hash(&marker), &entry)?;
+        #[cfg(morpheus_windows_update_acceptance)]
+        acceptance::step(56);
         let registration = self.registry.snapshot(&self.root.path)?;
         if registration.version != manifest.identity.version {
             return Err(startup_unsupported(
@@ -561,7 +588,7 @@ fn create_payload_tree(
     let _licenses = native::create_directory(&path.join("licenses"))?;
     let _themes = native::create_directory(&path.join("themes"))?;
     for (name, bytes) in FILES.into_iter().zip(files) {
-        native::write_new(&path.join(name), bytes)?;
+        native::write_new(&ledger_path(path, name)?, bytes)?;
     }
     native::write_new(&path.join(MARKER), marker)?;
     native::write_new(&path.join(UNINSTALLER), uninstaller)?;
@@ -633,10 +660,8 @@ fn prepare_restart_admitted<'a>(
     let uninstall_bytes = native::read(&session.root.path.join(UNINSTALLER), uninstaller.bytes)?;
     let mut old_files = Vec::new();
     for entry in &old.files {
-        old_files.push(native::read(
-            &session.root.path.join(&entry.path),
-            entry.bytes,
-        )?);
+        let source = ledger_path(&session.root.path, &entry.path)?;
+        old_files.push(native::read(&source, entry.bytes)?);
     }
     let references = old_files.iter().map(Vec::as_slice).collect::<Vec<_>>();
     create_payload_tree(
@@ -838,7 +863,7 @@ fn replace_payload(
                 .sha256
                 .as_str()
         };
-        let destination = session.root.path.join(path);
+        let destination = ledger_path(&session.root.path, path)?;
         let current = match fs::symlink_metadata(&destination) {
             Ok(_) => Some(hash(&native::read(&destination, MAX_UPDATE_BYTES)?)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -855,9 +880,9 @@ fn replace_payload(
             continue;
         }
         let source = if forward {
-            workspace.path.join("candidate").join(path)
+            ledger_path(&workspace.path.join("candidate"), path)?
         } else {
-            backup.join(path)
+            ledger_path(&backup, path)?
         };
         let bytes = native::read(&source, MAX_UPDATE_BYTES)?;
         if hash(&bytes) != desired {
@@ -871,12 +896,8 @@ fn replace_payload(
             native::publish_new(&destination, &temporary)?;
         }
         // Flush the replaced file through its own handle before the next step.
-        native::flush(&session.root.path.join(path))?;
-        if hash(&native::read(
-            &session.root.path.join(path),
-            MAX_UPDATE_BYTES,
-        )?) != desired
-        {
+        native::flush(&destination)?;
+        if hash(&native::read(&destination, MAX_UPDATE_BYTES)?) != desired {
             return Err(UpdateError::RecoveryRequired);
         }
         #[cfg(morpheus_windows_update_acceptance)]
@@ -1541,6 +1562,8 @@ fn begin_startup_with_validation(
         identity,
     )?;
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    #[cfg(morpheus_windows_update_acceptance)]
+    acceptance::step(59);
     if let Some(mut journal) = session.journal()? {
         if args
             .first()
