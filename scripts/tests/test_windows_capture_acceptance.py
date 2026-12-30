@@ -871,6 +871,18 @@ class InstalledWindowsUpdateTests(unittest.TestCase):
                 self.assertEqual(remaining.read_bytes(),b"retain after refused cleanup")
                 self.assertEqual(foreign.read_bytes(),b"untouched")
 
+    def test_cleanup_origin_never_discloses_paths_or_unscanned_sites(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            commands = update.Commands(Path(temporary).resolve(), {})
+            commands.cleanup_site = "inventory"
+            for scanned in (True, False):
+                result = update.gate_failure_diagnostic(commands, "complete", "compiler", scanned, False)
+                self.assertEqual(result["cleanup_site"], "inventory" if scanned else None)
+            commands.cleanup_site = "private-path"
+            result = update.gate_failure_diagnostic(commands, "complete", "workspace", True, False)
+            self.assertIsNone(result["cleanup_site"])
+            self.assertNotIn("private-path", json.dumps(result))
+
     def test_update_cleanup_refusal_diagnostic_keeps_only_builtin_category_and_bounded_numeric_codes(self):
         for code in (5,32,206):
             error=PermissionError(13,"private-path-and-error-body");error.winerror=code

@@ -399,7 +399,26 @@ _ACTOR_STEPS = dict(enumerate(("host", "plan_input", "directories", "plan_read",
                                "missing_exe", "missing_theme", "missing_text", "missing_json",
                                "missing_marker", "missing_uninstaller"), 40))
 _CLEANUP_GUARDS = {"walk", "inventory", "compiler_link", "compiler_scope", "release_count", "bridge_count",
-                   "compiler_identity", "compiler_handle", "fixture_link", "compiler_reparse"}
+                   "compiler_identity", "compiler_handle", "directory_denied", "listing_denied", "writable_denied", "fixture_link", "compiler_reparse"}
+
+
+def cleanup_site(error):
+    """Return only a fixed operation label, never a filename."""
+    if type(error) is not PermissionError or getattr(error, "winerror", None) != 5 or error.errno != 13:
+        return None
+    trace = error.__traceback__
+    operation = None
+    for _ in range(48):
+        if trace is None:
+            break
+        frame = trace.tb_frame
+        if frame.f_globals is globals():
+            name = frame.f_code.co_name
+            if name in {"remove_compiler_target", "remove_owned_workspace", "remove_owned_root",
+                        "inventory", "readonly"}:
+                operation = name
+        trace = trace.tb_next
+    return operation
 
 
 def _cleanup_refusal_diagnostic(error):
@@ -434,7 +453,7 @@ def gate_failure_diagnostic(commands, stage, cleanup_phase, scanned, cleaned, cl
     refusal = getattr(commands, "close_refusal", None)
     if (type(stage) is not str or stage not in _FAILURE_STAGES | {"complete"}
             or type(cleanup_phase) is not str or cleanup_phase not in {
-                "scan", "credentials", "job_gate", "registry", "scan_gate", "workspace", "complete"}
+                "scan", "credentials", "job_gate", "registry", "scan_gate", "compiler", "workspace", "complete"}
             or type(command) is not str or command not in {
                 "unavailable", "job_create", "start", "wait_log_bounds", "process_wait",
                 "exit_status", "job_query", "drain_log_bounds", "drain_deadline",
@@ -456,11 +475,15 @@ def gate_failure_diagnostic(commands, stage, cleanup_phase, scanned, cleaned, cl
             or sum(counts.values()) > 128 or type(scanned) is not bool or type(cleaned) is not bool
             or type(getattr(commands, "cleanup_failed", None)) is not bool):
         return None
+    site = getattr(commands, "cleanup_site", None)
+    if scanned is not True or type(site) is not str or site not in {
+            "remove_compiler_target", "remove_owned_workspace", "remove_owned_root", "inventory", "readonly"}:
+        site = None
     def layout(field):
         value = getattr(commands, field, None)
         return value if scanned is True and actor == "folder_name" and type(value) is str and value in _LAYOUTS else None
     return {"schema": 1, "check": "windows_update_gate_diagnostic", "stage": stage,
-            "setup_layout": layout("setup_layout"), "actor_layout": layout("actor_layout"),
+            "cleanup_site": site, "setup_layout": layout("setup_layout"), "actor_layout": layout("actor_layout"),
             "actor_step": actor, "command_phase": command, "job_close": close, "job_close_refusal": None if refusal is None else dict(refusal),
             "scan_phase": scan,
             "scan_counts": dict(counts), "cleanup_phase": cleanup_phase,
@@ -1095,7 +1118,20 @@ def remove_owned_root(root, identity, workspace, workspace_identity, *, deadline
             # even after rmtree has consumed files in the inner nonce tree.
             notice_source._remove_readonly_owned_leaf(
                 workspace, workspace_identity, function, path, error)
-        shutil.rmtree(root, onexc=readonly)
+        def remove_entry(function, path, error):
+            if type(error) is PermissionError and error.errno == 13 and getattr(error, "winerror", None) == 5:
+                if function is os.rmdir:
+                    raise CleanupGuard("directory_denied") from None
+                if function is os.scandir:
+                    raise CleanupGuard("listing_denied") from None
+                if function is os.unlink or function is os.remove:
+                    require(Path(path).is_absolute() and Path(path) != root and Path(path).is_relative_to(root)
+                            and ".." not in Path(path).parts)
+                    info = Path(path).lstat()
+                    if not getattr(info, "st_file_attributes", 1) & 1:
+                        raise CleanupGuard("writable_denied") from None
+            readonly(function, path, error)
+        shutil.rmtree(root, onexc=remove_entry)
     else:
         shutil.rmtree(root)
     require(not root.exists())
@@ -1261,11 +1297,14 @@ def execute(args):
                     cleanup_phase = "workspace"
                     try:
                         if vars(commands).get("target_identity") is not None:
+                            cleanup_phase = "compiler"
                             remove_compiler_target(workspace, workspace_identity, commands.target_identity, commands.deadline)
+                            cleanup_phase = "workspace"
                         remove_owned_workspace(workspace,workspace_identity,root,identity,deadline=commands.deadline); clean=True
                     except BaseException as error:
                         try:
                             cleanup_refusal = _cleanup_refusal_diagnostic(error)
+                            commands.cleanup_site = cleanup_site(error)
                         except BaseException:
                             pass  # Closed observation failure never replaces cleanup refusal.
                         raise
